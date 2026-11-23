@@ -1,0 +1,25 @@
+--- a/templates/base.html
++++ b/templates/base.html
+@@ -6,4 +6,5 @@
+ <title>{% block title %}{{ panel_name }}{% endblock %}</title>
+ <link rel="stylesheet" href="/static/v8.css">
+ <link rel="stylesheet" href="/static/v898.css">
++<link rel="stylesheet" href="/static/update-panel.css">
+ <style>
+@@ -36,7 +37,8 @@
+     <div class="nav-caption">CẤU HÌNH</div>
+     <a class="nav-item {% if request.path.startswith('/settings') %}active{% endif %}" href="/settings#cloudflare"><span class="ni">☁</span><span>Cloudflare DNS</span></a>
+     <a class="nav-item" href="/settings#nyanpass"><span class="ni">▣</span><span>Cấu hình Nyanpass</span></a>
+     <a class="nav-item" href="/settings#system"><span class="ni">⚙</span><span>Cài đặt hệ thống</span></a>
++    <a class="nav-item {% if request.path.startswith('/update') %}active{% endif %}" href="/update"><span class="ni">⟳</span><span>Cập nhật Panel</span>{% if update_badge and update_badge.available %}<span class="update-dot" title="Có bản cập nhật {{ update_badge.version }}"></span>{% endif %}</a>
+     <a class="nav-item {% if request.path.startswith('/notifications') %}active{% endif %}" href="/notifications"><span class="ni">♢</span><span>Thông báo</span></a>
+
+     <div class="nav-caption">KHÁC</div>
+@@ -62,6 +64,7 @@
+       </div>
+       <div class="topbar-actions">
+         <button class="round-icon" type="button" id="themeToggle" title="Giao diện">☼</button>
++        {% if update_badge and update_badge.available %}<a class="round-icon upd-badge" href="/update" title="Có bản cập nhật {{ update_badge.version }}">⟳</a>{% endif %}
+         <a class="round-icon notify" href="/notifications" title="Thông báo">♢{% if unread_notifications|default(0) %}<em>{{unread_notifications}}</em>{% endif %}</a>
+         <div class="avatar">AD</div>
+         <strong>admin</strong>

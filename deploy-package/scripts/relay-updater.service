@@ -1,0 +1,46 @@
+[Unit]
+Description=Relay Manager Update Daemon
+Documentation=https://github.com/owner/relay-manager
+After=network.target
+
+[Service]
+Type=simple
+User=relay
+Group=relay
+WorkingDirectory=/opt/relay-manager
+
+# Daemon runs independently from Gunicorn
+# config-dir phải là thư mục config CỦA WEB APP để daemon cập nhật
+# update-state.json (panel hiển thị trạng thái); shared-dir chỉ chứa queue/backups.
+ExecStart=/opt/relay-manager-shared/venv/bin/python -m updater.daemon \
+    --config-dir=/opt/relay-manager/config \
+    --shared-dir=/opt/relay-manager-shared \
+    --log-level=INFO
+
+# Restart on failure
+Restart=on-failure
+RestartSec=10s
+
+# Security hardening (principle of least privilege)
+# KHÔNG bật NoNewPrivileges: daemon restart service qua sudo (setuid) theo
+# sudoers bên dưới; NoNewPrivileges sẽ chặn sudo nâng quyền.
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+# Allow writes to shared directory for queue, backups, logs
+ReadWritePaths=/opt/relay-manager-shared
+# Allow writes to /opt for staging new versions
+ReadWritePaths=/opt
+
+# NO CAP_SYS_ADMIN - use sudoers for systemctl restart instead
+# Daemon calls: sudo systemctl restart relay-manager.service
+# Requires: /etc/sudoers.d/relay-updater with NOPASSWD for specific command
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=relay-updater
+
+[Install]
+WantedBy=multi-user.target

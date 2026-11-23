@@ -1,0 +1,107 @@
+# Relay Manager — .gitignore for public GitHub release
+# Never commit secrets, runtime data, or third-party dependencies
+
+# Production config / secrets
+config/
+*.key
+*.pem
+id_rsa*
+known_hosts
+.ssh/
+
+# Runtime data / databases
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.bak
+*.bak.*
+*.orig
+
+# Logs / backups / temporary
+logs/
+backups/
+*.log
+*.tmp
+*.swp
+*~
+
+# Python
+venv/
+.venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE / development
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+.claude/
+settings.local.json
+.claude/settings.local.json
+
+# Backup files
+*.backup*
+*.bak*
+*.before*
+*.orig
+*.old
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Release artifacts (upload to GitHub Releases, never commit)
+*.tar.gz
+*.tgz
+*.zip
+*.sha256
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.log
+*.tar.gz
+*.zip
+data/
+config/
+logs/
+backups/
+venv/
+.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+node_modules/
+*.pyc
+credentials.json
+secrets.json
+id_rsa
+id_ed25519

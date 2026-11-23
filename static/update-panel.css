@@ -1,0 +1,58 @@
+/* Update Panel — styles scoped to the update section + sidebar badge. */
+
+.nav-item .update-dot{
+  display:inline-block;
+  width:8px;height:8px;margin-left:6px;
+  border-radius:50%;
+  background:#ff4d4f;
+  box-shadow:0 0 0 3px rgba(255,77,79,.18);
+  vertical-align:middle;
+}
+
+.topbar-actions .upd-badge{
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  color:#cf1322!important;
+  background:#fff1f0;
+  border:1px solid #ffccc7;
+  text-decoration:none;
+  animation:upd-pulse 2.4s ease-in-out infinite;
+}
+@keyframes upd-pulse{
+  0%,100%{box-shadow:0 0 0 0 rgba(255,77,79,.28);}
+  50%{box-shadow:0 0 0 6px rgba(255,77,79,0);}
+}
+
+.upd-chip{
+  display:inline-block;
+  margin-left:8px;
+  padding:3px 9px;
+  border-radius:999px;
+  font-size:11px;
+  font-weight:700;
+  line-height:1.4;
+  vertical-align:middle;
+}
+.upd-chip-on{background:#fff1f0;color:#cf1322;border:1px solid #ffccc7;}
+.upd-chip-off{background:#f6ffed;color:#237804;border:1px solid #b7eb8f;}
+.upd-chip-wait{background:#f5f5f5;color:#595959;border:1px solid #d9d9d9;}
+
+.upd-error{color:#cf1322;}
+
+.upd-notes{
+  margin-top:10px;
+  padding:10px 12px;
+  max-height:240px;
+  overflow:auto;
+  white-space:pre-wrap;
+  word-break:break-word;
+  font-size:12px;
+  line-height:1.55;
+  color:#374151;
+  background:#f8fafc;
+  border:1px solid #e5e7eb;
+  border-radius:8px;
+}
+
+.page .primary-btn[disabled]{opacity:.5;cursor:not-allowed;}

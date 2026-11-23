@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block page_title %}Cập nhật Panel{% endblock %}
+{% block content %}
+{% set apply_labels = {'idle': 'Chưa chạy', 'running': 'Đang chạy', 'success': 'Thành công', 'error': 'Lỗi'} %}
+{% set latest_display = state.latest_version or (state.latest_commit[:7] if state.latest_commit else '—') %}
+
+<section class="panel page-panel">
+  <div class="panel-heading">
+    <h2>Trạng thái cập nhật</h2>
+    {% if state.update_available %}
+      <span class="upd-chip upd-chip-on">Có bản mới {{ latest_display }}</span>
+    {% elif state.ok %}
+      <span class="upd-chip upd-chip-off">Đã là bản mới nhất</span>
+    {% else %}
+      <span class="upd-chip upd-chip-wait">Chưa kiểm tra</span>
+    {% endif %}
+  </div>
+  <div class="settings-grid">
+    <div><label>Phiên bản hiện tại</label><input value="{{ current_version }}" readonly></div>
+    <div><label>Bản mới nhất trên GitHub</label><input value="{{ latest_display }}" readonly></div>
+    <div><label>Lần kiểm tra gần nhất (UTC)</label><input value="{{ state.checked_at or '—' }}" readonly></div>
+    <div><label>Chế độ so sánh</label><input value="{{ state.compare_mode or '—' }}" readonly></div>
+  </div>
+  {% if state.error %}<p class="form-note upd-error">Lỗi kiểm tra: {{ state.error }}</p>{% endif %}
+  {% if state.latest_url %}<p class="form-note">Nguồn: <a href="{{ state.latest_url }}" target="_blank" rel="noopener">{{ state.latest_url }}</a></p>{% endif %}
+  {% if state.latest_commit %}<p class="form-note">Commit mới nhất: <b>{{ state.latest_commit[:12] }}</b>{% if state.installed_commit %} · Đang cài: <b>{{ state.installed_commit[:12] }}</b>{% endif %}</p>{% endif %}
+  {% if state.notes %}<div class="upd-notes">{{ state.notes }}</div>{% endif %}
+  <div class="inline-actions" style="margin-top:14px">
+    <form method="post" action="{{ url_for('update_panel.check') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="primary-btn" type="submit">Kiểm tra ngay</button></form>
+    <span class="form-note">Tự kiểm tra theo chu kỳ cấu hình bên dưới. Kiểm tra thủ công luôn được phép.</span>
+  </div>
+</section>
+
+<form method="post" action="{{ url_for('update_panel.save') }}">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+<section class="panel page-panel mt">
+  <div class="panel-heading"><h2>Cấu hình GitHub Repository</h2></div>
+  <label class="switch-line"><input type="checkbox" name="enabled" value="1" {% if settings.enabled %}checked{% endif %}><span>Tự động kiểm tra phiên bản mới</span></label>
+  <div class="settings-grid">
+    <div><label>Owner</label><input name="repo_owner" value="{{ settings.repo_owner }}" placeholder="vd: my-org" autocomplete="off"></div>
+    <div><label>Repository</label><input name="repo_name" value="{{ settings.repo_name }}" placeholder="vd: relay-manager" autocomplete="off"></div>
+    <div><label>Branch</label><input name="branch" value="{{ settings.branch }}" placeholder="main" autocomplete="off"></div>
+    <div>
+      <label>Chế độ so sánh</label>
+      <select name="mode">
+        <option value="release" {% if settings.mode == 'release' %}selected{% endif %}>Release / Tag mới nhất</option>
+        <option value="branch" {% if settings.mode == 'branch' %}selected{% endif %}>Commit mới nhất của branch</option>
+      </select>
+    </div>
+    <div><label>Chu kỳ kiểm tra (phút)</label><input type="number" name="check_interval_minutes" min="5" max="1440" value="{{ settings.check_interval_minutes }}"></div>
+  </div>
+  <div class="settings-grid" style="margin-top:12px">
+    <div>
+      <label>GitHub Token (tùy chọn)</label>
+      <input type="password" name="github_token" autocomplete="new-password" placeholder="{% if settings.token_set %}Đã lưu token — để trống nếu không đổi{% else %}ghp_... hoặc github_pat_...{% endif %}">
+      <p class="form-note">Token tùy chọn cho repo public (60 request/giờ nếu không có token). Repo private cần token có quyền đọc repository (fine-grained: <b>Contents + Metadata</b> read; classic: <b>repo</b> read).</p>
+    </div>
+  </div>
+  {% if settings.token_set %}<label class="switch-line"><input type="checkbox" name="clear_token" value="1"><span>Xóa token đã lưu</span></label>{% endif %}
+  <p class="form-note">Repo chưa có release/tag sẽ tự chuyển sang so sánh commit của branch. Hệ thống tải mã nguồn qua HTTPS tarball, không yêu cầu Git credentials.</p>
+</section>
+
+<section class="panel page-panel mt">
+  <div class="panel-heading"><h2>Cập nhật thủ công</h2></div>
+  <label class="switch-line"><input type="checkbox" name="apply_enabled" value="1" {% if settings.apply_enabled %}checked{% endif %}><span>Cho phép nút cập nhật thủ công</span></label>
+  <label class="switch-line"><input type="checkbox" name="apply_restart" value="1" {% if settings.apply_restart %}checked{% endif %}><span>Tự khởi động lại dịch vụ sau khi cập nhật</span></label>
+  <div class="settings-grid" style="margin-top:12px">
+    <div><label>Lệnh khởi động lại</label><input name="restart_command" value="{{ settings.restart_command }}" placeholder="systemctl restart relay-manager"></div>
+  </div>
+  <p class="form-note">Nút cập nhật tải tarball từ GitHub, giải nén vào staging, kiểm tra cú pháp, sao lưu phiên bản hiện tại, triển khai atomic. Không cần Git credentials trên máy chủ. Lệnh khởi động lại được tách bằng shlex.</p>
+  <div class="save-bar"><button class="primary-btn" type="submit">Lưu cấu hình</button></div>
+</section>
+</form>
+
+<section class="panel page-panel mt">
+  <div class="panel-heading"><h2>Áp dụng cập nhật</h2></div>
+  <div class="settings-grid">
+    <div><label>Trạng thái lần chạy</label><input value="{{ apply_labels.get(state.apply_status, state.apply_status) }}" readonly></div>
+    <div><label>Hoàn tất lúc (UTC)</label><input value="{{ state.applied_at or '—' }}" readonly></div>
+  </div>
+  {% if state.apply_message %}<p class="form-note {% if state.apply_status == 'error' %}upd-error{% endif %}">{{ state.apply_message }}</p>{% endif %}
+  <form method="post" action="{{ url_for('update_panel.apply') }}" onsubmit="return confirm('Cập nhật mã nguồn panel ngay bây giờ? Dịch vụ có thể khởi động lại sau khi cập nhật.');">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="primary-btn" type="submit" {% if not settings.apply_enabled or not state.update_available %}disabled{% endif %}>Cập nhật ngay</button>
+    {% if not settings.apply_enabled %}<span class="form-note">Đang tắt: bật "Cho phép nút cập nhật thủ công" ở trên để dùng.</span>{% elif not state.update_available %}<span class="form-note">Chưa có bản mới để áp dụng.</span>{% endif %}
+  </form>
+</section>
+
+{% if state.apply_status == 'running' %}<script>setTimeout(function(){location.reload();},5000);</script>{% endif %}
+{% endblock %}

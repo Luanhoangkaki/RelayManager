@@ -1,0 +1,24 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -60,5 +60,21 @@ fernet_key = base64.urlsafe_b64encode(hashlib.sha256(SECRET_KEY.encode()).diges
+ TOKEN_CIPHER = Fernet(fernet_key)
+
++# Update Panel (GitHub Private): standalone module, optional. A registration
++# error must never break the existing panel features.
++try:
++    from app.update_panel import init_update_panel
++except ImportError:
++    from update_panel import init_update_panel
++try:
++    # Hooks resolve lazily: create_notification/log_activity are defined below.
++    init_update_panel(
++        app, cipher=TOKEN_CIPHER, app_dir=APP_DIR, config_dir=CONFIG_DIR,
++        notifier=lambda t, m, l="info": create_notification(t, m, l),
++        activity_logger=lambda e, m, l="INFO": log_activity(e, m, l),
++    )
++except Exception as _update_panel_error:
++    app.logger.warning("Update Panel disabled: %s", _update_panel_error)
++
+ login_manager = LoginManager()
+ login_manager.init_app(app)
+ login_manager.login_view = "login"
