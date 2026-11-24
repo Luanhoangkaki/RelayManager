@@ -427,7 +427,7 @@ def default_state():
 def load_state(config_dir=None):
     state = default_state()
     state.update(_read_json(state_path(config_dir)))
-    if state.get("apply_status") == "running":
+    if state.get("apply_status") in ("queued", "running"):
         started = _parse_iso(state.get("apply_started_at"))
         if started is None or (datetime.now(timezone.utc) - started) > timedelta(
                 minutes=STALE_APPLY_MINUTES):
