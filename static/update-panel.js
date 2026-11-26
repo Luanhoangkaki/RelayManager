@@ -359,8 +359,16 @@
   var _applySubmitted = false;
   var _applyButtonHTML = '';
   var _reconnectNoticeShown = false;
+  var _sawActiveApply = false;
+  var _idlePollsAfterSubmit = 0;
+  var _reloadScheduled = false;
   var POLL_INTERVAL = 2000;
   var POLL_TIMEOUT = 10 * 60 * 1000;
+  var POLL_REQUEST_TIMEOUT = 8000;
+  var RECHECK_REQUEST_TIMEOUT = 12000;
+  var RELOAD_GUARD_KEY = 'upd-reload-guard';
+  var RELOAD_GUARD_WINDOW = 15000;
+  var MAX_IDLE_POLLS_AFTER_SUBMIT = 3;
   var TERMINAL_STATUSES = {
     'success': 'success',
     'error': 'failed',
@@ -374,6 +382,8 @@
     if (_statusPollTimer) return;
     _pollCount = 0;
     _pollStartedAt = Date.now();
+    _sawActiveApply = false;
+    _idlePollsAfterSubmit = 0;
     updateDaemonStatus();
   };
 
@@ -426,28 +436,48 @@
    * then reload page. This ensures current_version and update_available are
    * re-computed from actual VERSION file.
    */
+  /**
+   * Reload the page at most once per terminal result. A sessionStorage
+   * guard stops a reload loop if the reloaded page reports the same result.
+   */
+  var reloadOnce = function (delay) {
+    if (_reloadScheduled) return;
+    _reloadScheduled = true;
+    try {
+      var last = parseInt(window.sessionStorage.getItem(RELOAD_GUARD_KEY) || '0', 10);
+      if (last && Date.now() - last < RELOAD_GUARD_WINDOW) return;
+      window.sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now()));
+    } catch (e) { /* storage unavailable: _reloadScheduled still guards this page */ }
+    window.setTimeout(function () { window.location.reload(); }, delay || 800);
+  };
+
   var triggerReCheckThenReload = function () {
     var checkForm = document.querySelector('.upd-check-form');
     if (!checkForm) {
-      window.setTimeout(function () { window.location.reload(); }, 1500);
+      reloadOnce(1500);
       return;
     }
 
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = controller ? window.setTimeout(function () { controller.abort(); }, RECHECK_REQUEST_TIMEOUT) : null;
     var formData = new FormData(checkForm);
     fetch(checkForm.action, {
       method: 'POST',
       body: formData,
       credentials: 'same-origin',
-      redirect: 'manual'
+      redirect: 'manual',
+      signal: controller ? controller.signal : undefined
     })
-    .then(function (response) {
+    .then(function () {
+      if (timer) window.clearTimeout(timer);
       // Check completed (or redirected), now reload to show updated state
-      window.setTimeout(function () { window.location.reload(); }, 1000);
+      reloadOnce(1000);
     })
     .catch(function (err) {
+      if (timer) window.clearTimeout(timer);
       console.error('Re-check failed:', err);
-      // Reload anyway to show partial state
-      window.setTimeout(function () { window.location.reload(); }, 1000);
+      // Reload anyway: the page re-reads VERSION and the reconciled state
+      reloadOnce(1000);
     });
   };
 
@@ -482,6 +512,39 @@
     }, 5000);
   };
 
+  /**
+   * GET /update/api/status with a request timeout, so a hung request during
+   * the service restart cannot leave _pollInFlight stuck forever.
+   */
+  var fetchStatusJson = function (timeoutMs) {
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = controller ? window.setTimeout(function () { controller.abort(); }, timeoutMs || POLL_REQUEST_TIMEOUT) : null;
+    return fetch('/update/api/status', {
+      method: 'GET',
+      headers: { 'Accept': 'application/json' },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined
+    })
+    .then(function (response) {
+      if (timer) window.clearTimeout(timer);
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      return response.json();
+    }, function (err) {
+      if (timer) window.clearTimeout(timer);
+      throw err;
+    });
+  };
+
+  /** Run a UI render step; log and swallow its errors. */
+  var safeRender = function (fn, arg) {
+    try {
+      fn(arg);
+    } catch (e) {
+      console.error('Update panel render failed:', e);
+    }
+  };
+
   // ========================================================================
   // Fetch daemon status and update service status in UI
   // ========================================================================
@@ -496,30 +559,39 @@
       return;
     }
     _pollInFlight = true;
-    fetch('/update/api/status', {
-      method: 'GET',
-      headers: { 'Accept': 'application/json' },
-      credentials: 'same-origin'
-    })
-    .then(function (response) {
-      if (!response.ok) throw new Error('HTTP ' + response.status);
-      return response.json();
-    })
+    fetchStatusJson(POLL_REQUEST_TIMEOUT)
     .then(function (data) {
       _pollInFlight = false;
-      if (!data.ok) throw new Error('API returned not ok');
+      if (!data || !data.ok) throw new Error('API returned not ok');
       _reconnectNoticeShown = false;
       var state = data.state || {};
-      updateVersionAvailability(state);
-      var terminalResult = TERMINAL_STATUSES[state.apply_status] ||
-        TERMINAL_STATUSES[data.daemon_result];
-      var isUpdating = !!data.applying || ['queued', 'running'].indexOf(state.apply_status) !== -1;
+      var applyStatus = String(state.apply_status || '');
+      // Only the backend-reconciled apply_status decides the outcome: it is
+      // matched to this request by time and target. The raw daemon_result
+      // can belong to an earlier update and must not end polling.
+      var terminalResult = TERMINAL_STATUSES[applyStatus];
+      var isUpdating = !!data.applying || applyStatus === 'queued' || applyStatus === 'running';
+      if (isUpdating) _sawActiveApply = true;
       _lastUpdating = isUpdating;
-      if (data.services) updateServiceStatus(data.services);
-      updateProgress(data);
-      updateApplyButton(data);
+      // A rendering error must not be mistaken for a lost connection.
+      safeRender(updateVersionAvailability, state);
+      if (data.services) safeRender(updateServiceStatus, data.services);
+      safeRender(updateProgress, data);
+      safeRender(updateApplyButton, data);
 
-      if (_applySubmitted && terminalResult) {
+      if (_applySubmitted && !isUpdating && !_sawActiveApply) {
+        // The request never reached the queue (server validation rejected
+        // it with a flash message). Reload once so that message is shown.
+        _idlePollsAfterSubmit += 1;
+        if (_idlePollsAfterSubmit >= MAX_IDLE_POLLS_AFTER_SUBMIT) {
+          _applySubmitted = false;
+          stopStatusPolling();
+          reloadOnce(500);
+          return;
+        }
+      }
+
+      if (_applySubmitted && _sawActiveApply && !isUpdating && terminalResult) {
         var message = state.apply_message || data.daemon_result_message ||
           ({success: 'Cập nhật thành công.', failed: 'Cập nhật thất bại.',
             rollback_success: 'Cập nhật thất bại, rollback thành công.',
@@ -530,7 +602,9 @@
         stopStatusPolling();
         fetchHistory();
         if (terminalResult === 'success') {
-          window.sessionStorage.setItem('upd-success-notice', 'Cập nhật Panel thành công.');
+          try {
+            window.sessionStorage.setItem('upd-success-notice', 'Cập nhật Panel thành công.');
+          } catch (e) { /* storage unavailable: skip the post-reload notice */ }
           triggerReCheckThenReload();
         } else {
           restoreApplyButton();
