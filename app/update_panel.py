@@ -36,6 +36,20 @@ try:
 except ImportError:
     requests = None
 
+# Import updater modules
+from updater.github_api import (
+    get_latest_stable_release,
+    get_commit_comparison,
+    get_release_by_tag,
+    is_stable_version_tag,
+    GitHubAPIError,
+    GitHubRateLimitError,
+)
+from updater.heartbeat import is_daemon_alive
+from updater.queue import submit_update_request, queue_file_age
+from updater.history import get_history, get_last_update
+from updater.releases import ReleaseFormatError, parse_checksum_text, select_release_assets
+
 GITHUB_API = "https://api.github.com"
 USER_AGENT = "relay-manager-update-panel"
 SETTINGS_FILENAME = "update-settings.json"
@@ -49,11 +63,18 @@ APPLY_LOCK_FILE = "update-apply.lock"  # Inter-process lock for apply_update
 HEALTH_CHECK_TIMEOUT = 30  # seconds
 HEALTH_CHECK_INTERVAL = 2  # seconds between checks
 
+# Shared runtime directory for daemon communication (queue, heartbeat,
+# history, daemon state). Must match --shared-dir / ReadWritePaths in
+# scripts/relay-updater.service.
+DEFAULT_SHARED_DIR = "/opt/relay-manager-shared"
+HEARTBEAT_FILENAME = "updater-heartbeat.json"  # must match updater/daemon.py
+
 _bp = Blueprint("update_panel", __name__)
 
 _config = {
     "app_dir": "/opt/relay-manager",
     "config_dir": "/opt/relay-manager/config",
+    "shared_dir": DEFAULT_SHARED_DIR,  # Shared runtime directory for daemon communication
     "cipher": None,
     # Optional hooks, injected from app/main.py at registration time. They let
     # the module record events without importing the main application.
@@ -248,7 +269,7 @@ def _check_health(timeout=HEALTH_CHECK_TIMEOUT, interval=HEALTH_CHECK_INTERVAL):
 # Version comparison
 # ---------------------------------------------------------------------------
 
-_VERSION_NUM_RE = re.compile(r"(\d+(?:\.\d+)*)")
+_VERSION_NUM_RE = re.compile(r"^v?(\d+(?:\.\d+)*)$", re.IGNORECASE)
 
 
 def parse_version(text):
@@ -312,8 +333,8 @@ def local_git_commit(app_dir=None):
 def default_settings():
     return {
         "enabled": True,
-        "repo_owner": "",
-        "repo_name": "",
+        "repo_owner": "Luanhoangkaki",
+        "repo_name": "RelayManager",
         "branch": "main",
         "mode": "release",            # release: latest release/tag, branch: HEAD commit
         "token_enc": "",
@@ -424,9 +445,79 @@ def default_state():
     }
 
 
-def load_state(config_dir=None):
+def _read_daemon_state(shared_dir=None):
+    """Read the daemon result without confusing it with panel state."""
+    path = os.path.join(shared_dir or _shared_dir(), "update-state.json")
+    data = _read_json(path)
+    return data if isinstance(data, dict) else {}
+
+
+def _daemon_result_for(state, shared_dir=None):
+    """Return a daemon terminal result belonging to this apply request."""
+    daemon = _read_daemon_state(shared_dir)
+    status = str(daemon.get("status") or "")
+    if status not in {"success", "failed", "rejected"}:
+        return daemon
+    started = _parse_iso((state or {}).get("apply_started_at"))
+    daemon_time = daemon.get("timestamp")
+    if started is not None and daemon_time:
+        try:
+            if float(daemon_time) < started.timestamp() - 5:
+                return {}
+        except (TypeError, ValueError):
+            return {}
+    target = str((state or {}).get("latest_version") or "")
+    daemon_target = str(daemon.get("target_version") or "")
+    result = daemon.get("result") or {}
+    result_target = str(result.get("new_version") or "") if isinstance(result, dict) else ""
+    if target and daemon_target and daemon_target != target and result_target != target:
+        return {}
+    return daemon
+
+
+def _reconcile_state(state, config_dir=None, app_dir=None):
+    """Merge daemon outcome and actual VERSION into the panel state."""
+    data = default_state()
+    data.update(state or {})
+    current = read_version(app_dir)
+    data["current_version"] = current
+    if data.get("apply_status") in ("queued", "running"):
+        daemon = _daemon_result_for(data, _shared_dir())
+        daemon_status = str(daemon.get("status") or "")
+        result = daemon.get("result") or {}
+        if daemon_status in {"success", "failed", "rejected"}:
+            message = str(daemon.get("message") or "")
+            if isinstance(result, dict):
+                message = str(result.get("message") or message)
+                rollback_ok = result.get("rollback_ok")
+                if daemon_status == "failed" and rollback_ok is True:
+                    data["apply_status"] = "rollback_success"
+                elif daemon_status == "failed" and rollback_ok is False:
+                    data["apply_status"] = "rollback_failed"
+                else:
+                    data["apply_status"] = "success" if daemon_status == "success" else "error"
+            else:
+                data["apply_status"] = "success" if daemon_status == "success" else "error"
+            data["apply_message"] = message[:500]
+            if data["apply_status"] == "success":
+                data["applied_at"] = data.get("applied_at") or _now_iso()
+            data["apply_started_at"] = ""
+    latest = str(data.get("latest_version") or "")
+    if latest:
+        data["update_available"] = is_newer(latest, current)
+    elif data.get("compare_mode") == "commit":
+        data["update_available"] = bool(
+            data.get("latest_commit") and
+            data.get("latest_commit") != data.get("installed_commit"))
+    if config_dir is not None and data != state:
+        save_state(data, config_dir)
+    return data
+
+
+def load_state(config_dir=None, app_dir=None):
     state = default_state()
     state.update(_read_json(state_path(config_dir)))
+    state = _reconcile_state(state, config_dir, app_dir)
     if state.get("apply_status") in ("queued", "running"):
         started = _parse_iso(state.get("apply_started_at"))
         if started is None or (datetime.now(timezone.utc) - started) > timedelta(
@@ -541,51 +632,99 @@ def _fetch_branch_info(base_url, settings, token, timeout):
     }
 
 
+_CHECKSUM_TEXT_HOSTS = {"github.com", "objects.githubusercontent.com",
+                        "release-assets.githubusercontent.com"}
+_MAX_CHECKSUM_BYTES = 64 * 1024
+
+
+def _download_small_text(url, timeout=15):
+    """Download a small public text asset (the .sha256 file) from GitHub."""
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.scheme != "https" or parts.hostname not in _CHECKSUM_TEXT_HOSTS:
+        raise UpdateError("URL checksum không hợp lệ: %s" % url)
+    req = urllib.request.Request(url)
+    req.add_header("User-Agent", "RelayManager-Updater")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final = urllib.parse.urlsplit(resp.geturl())
+            if final.scheme != "https" or final.hostname not in _CHECKSUM_TEXT_HOSTS:
+                raise UpdateError("Checksum redirect tới host không được phép")
+            data = resp.read(_MAX_CHECKSUM_BYTES + 1)
+    except UpdateError:
+        raise
+    except Exception as exc:
+        raise UpdateError("Không tải được file checksum: %s" % str(exc)[:200]) from None
+    if len(data) > _MAX_CHECKSUM_BYTES:
+        raise UpdateError("File checksum quá lớn")
+    return data.decode("utf-8", "replace")
+
+
 def fetch_remote_info(settings, token="", timeout=15):
     """Query GitHub for the newest release/tag (or branch HEAD)."""
     owner, repo = _validate_repo(settings)
-    base_url = "%s/repos/%s/%s" % (
-        GITHUB_API, urllib.parse.quote(owner), urllib.parse.quote(repo))
+
+    # Branch mode uses legacy implementation
     if str((settings or {}).get("mode") or "") == "branch":
+        base_url = "%s/repos/%s/%s" % (
+            GITHUB_API, urllib.parse.quote(owner), urllib.parse.quote(repo))
         return _fetch_branch_info(base_url, settings, token, timeout)
 
+    # Release mode: use github_api module for stable releases
     try:
-        data = _github_get(base_url + "/releases/latest", token, timeout)
-        if isinstance(data, dict) and data.get("tag_name"):
-            return {
-                "kind": "release",
-                "version": str(data.get("tag_name") or ""),
-                "tag": str(data.get("tag_name") or ""),
-                "commit": "",
-                "url": str(data.get("html_url") or ""),
-                "published_at": str(data.get("published_at") or ""),
-                "notes": str(data.get("body") or "")[:MAX_NOTES],
-            }
-    except UpdateError as exc:
-        if exc.status != 404:
-            raise
+        release = get_latest_stable_release(owner=owner, repo=repo)
+        if release and isinstance(release, dict):
+            tag_name = str(release.get("tag_name") or "")
+            if tag_name and is_stable_version_tag(tag_name):
+                # Extract assets list and find tarball
+                assets = release.get("assets", [])
+                asset_url = ""
+                checksum = ""
+                asset_error = ""
+                try:
+                    # Public repo: queue never carries auth -> browser URLs.
+                    picked = select_release_assets(assets, tag_name, False)
+                    checksum = parse_checksum_text(
+                        _download_small_text(picked["checksum_url"], timeout),
+                        picked["tarball_name"])
+                    asset_url = picked["tarball_url"]
+                except ReleaseFormatError as exc:
+                    asset_error = str(exc)
+                except UpdateError as exc:
+                    asset_error = exc.message
 
-    try:
-        tags = _github_get(base_url + "/tags?per_page=1", token, timeout)
-    except UpdateError:
-        tags = []
-    if isinstance(tags, list) and tags and isinstance(tags[0], dict):
-        tag = str(tags[0].get("name") or "")
-        if tag:
-            return {
-                "kind": "tag",
-                "version": tag,
-                "tag": tag,
-                "commit": str((tags[0].get("commit") or {}).get("sha") or ""),
-                "url": "https://github.com/%s/%s/releases/tag/%s" % (
-                    owner, repo, urllib.parse.quote(tag)),
-                "published_at": "",
-                "notes": "Tag mới nhất: %s" % tag,
-            }
+                return {
+                    "kind": "release",
+                    "version": tag_name,
+                    "tag": tag_name,
+                    "commit": str(release.get("target_commitish") or ""),
+                    "url": str(release.get("html_url") or ""),
+                    "published_at": str(release.get("published_at") or ""),
+                    "notes": str(release.get("body") or "")[:MAX_NOTES],
+                    "assets": assets,
+                    "asset_url": asset_url,
+                    "checksum": checksum,  # from the release's .sha256 asset
+                    "asset_error": asset_error,
+                }
+    except GitHubRateLimitError as exc:
+        raise UpdateError(str(exc)) from None
+    except GitHubAPIError as exc:
+        raise UpdateError("Không thể lấy thông tin release từ GitHub: %s" % exc) from None
 
-    fallback = _fetch_branch_info(base_url, settings, token, timeout)
-    fallback["kind"] = "branch-fallback"
-    return fallback
+    # Release mode is deliberately release-only.  A missing stable Release is
+    # not evidence of an update and must never fall back to a tag or branch.
+    return {
+        "kind": "release",
+        "version": "",
+        "tag": "",
+        "commit": "",
+        "url": "",
+        "published_at": "",
+        "notes": "Chưa có stable Release hợp lệ.",
+        "assets": [],
+        "asset_url": "",
+        "checksum": "",
+        "asset_error": "Chưa có stable Release có tag phiên bản hợp lệ.",
+    }
 
 
 def evaluate_update(remote, current_version, state, local_commit=""):
@@ -615,7 +754,7 @@ def run_check(settings=None, cipher=None, current_version=None, app_dir=None,
     cipher = cipher if cipher is not None else _config["cipher"]
     settings = settings if settings is not None else load_settings(config_dir)
     current_version = current_version or read_version(app_dir)
-    state = load_state(config_dir)
+    state = load_state(config_dir, app_dir)
     previous_available = bool(state.get("update_available"))
     previous_latest = str(state.get("latest_version")
                           or state.get("latest_commit") or "")
@@ -638,6 +777,9 @@ def run_check(settings=None, cipher=None, current_version=None, app_dir=None,
             "latest_tag": str(remote.get("tag") or ""),
             "latest_commit": str(remote.get("commit") or ""),
             "latest_url": str(remote.get("url") or ""),
+            "latest_asset_url": str(remote.get("asset_url") or ""),
+            "latest_checksum": str(remote.get("checksum") or ""),
+            "latest_asset_error": str(remote.get("asset_error") or ""),
             "published_at": str(remote.get("published_at") or ""),
             "notes": str(remote.get("notes") or "")[:MAX_NOTES],
         })
@@ -668,7 +810,7 @@ def run_check(settings=None, cipher=None, current_version=None, app_dir=None,
     elif not state.get("ok"):
         _log_activity("UPDATE_CHECK_ERROR",
                       "Kiểm tra cập nhật thất bại: %s"
-                      % str(state.get("error") or "")[:200], "WARN")
+                      % str(state.get("error") or "")[:200], "ERROR")
     return state
 
 
@@ -867,7 +1009,7 @@ def apply_update(settings, app_dir=None, config_dir=None):
     """
     app_dir = app_dir or _config["app_dir"]
     config_dir = _cfg_dir(config_dir)
-    state = load_state(config_dir)
+    state = load_state(config_dir, app_dir)
     lock_fd = None
 
     def _fail(message):
@@ -1069,8 +1211,8 @@ def apply_update(settings, app_dir=None, config_dir=None):
         message = f"Đã cập nhật lên phiên bản {new_version}."
 
         # Step 7: Restart services if enabled
-        restart = bool((settings or {}).get("apply_restart")) and bool(
-            str((settings or {}).get("restart_command") or "").strip())
+        restart = bool((settings or {}).get("apply_restart")) and (
+            _restart_argv((settings or {}).get("restart_command")) is not None)
 
         if restart:
             state["apply_message"] = message + " Đang khởi động lại dịch vụ..."
@@ -1171,10 +1313,33 @@ def apply_update(settings, app_dir=None, config_dir=None):
                 pass
 
 
+# Only these exact argv lists may ever be executed from the panel. The setting
+# is user-editable, so anything else (pipes, other units, other binaries) is
+# refused instead of being run.
+_ALLOWED_RESTART_ARGV = (
+    ("systemctl", "restart", "relay-manager"),
+    ("systemctl", "restart", "relay-manager.service"),
+    ("sudo", "systemctl", "restart", "relay-manager"),
+    ("sudo", "systemctl", "restart", "relay-manager.service"),
+)
+
+
+def _restart_argv(command):
+    """Return the argv list if ``command`` is an allowed restart command."""
+    try:
+        args = tuple(shlex.split(str(command or "")))
+    except ValueError:
+        return None
+    return list(args) if args in _ALLOWED_RESTART_ARGV else None
+
+
 def _spawn_restart(command):
-    """Spawn restart command in detached thread after 2s delay."""
-    args = shlex.split(str(command or ""))
+    """Spawn an allow-listed restart command in a thread after 2s delay."""
+    args = _restart_argv(command)
     if not args:
+        _log_activity("UPDATE_RESTART_REFUSED",
+                      "Lệnh khởi động lại không nằm trong danh sách cho phép.",
+                      "WARNING")
         return False
 
     def _later():
@@ -1251,15 +1416,74 @@ def page():
     )
 
 
+def _shared_dir() -> str:
+    """Shared directory used for queue, heartbeat, history and daemon state."""
+    return _config.get("shared_dir") or DEFAULT_SHARED_DIR
+
+
+def _heartbeat_path() -> str:
+    """Full path of the daemon heartbeat file (not the directory)."""
+    return os.path.join(_shared_dir(), HEARTBEAT_FILENAME)
+
+
+def _daemon_status_payload():
+    """Return the daemon state file fields used by the status API."""
+    daemon = _read_daemon_state(_shared_dir())
+    result = daemon.get("result") if isinstance(daemon.get("result"), dict) else {}
+    return {
+        "daemon_result": str(daemon.get("status") or ""),
+        "daemon_result_message": str(
+            result.get("message") or daemon.get("message") or "")[:500],
+        "daemon_result_timestamp": daemon.get("timestamp"),
+        "daemon_result_target": str(
+            result.get("new_version") or daemon.get("target_version") or ""),
+    }
+
+
 @_bp.get("/update/api/status")
 @login_required
 def api_status():
-    return jsonify({
+    daemon_alive = False
+    daemon_pid = None
+    daemon_status = None
+    daemon_progress = None
+    daemon_step = None
+
+    try:
+        heartbeat_file = _heartbeat_path()
+        daemon_alive = is_daemon_alive(heartbeat_file)
+        if daemon_alive:
+            # Read detailed info from heartbeat file
+            from updater.heartbeat import read_heartbeat
+            heartbeat_data = read_heartbeat(heartbeat_file)
+            if heartbeat_data:
+                daemon_pid = heartbeat_data.get("pid")
+                daemon_status = heartbeat_data.get("status")
+                daemon_progress = heartbeat_data.get("progress")
+                daemon_step = heartbeat_data.get("step")
+    except Exception:
+        pass  # Daemon status unavailable, continue with daemon_alive=False
+
+    # Get service status (cached, non-blocking)
+    from updater.service_status import get_service_status
+    services = get_service_status(use_cache=True)
+
+    state = load_state()
+    payload = {
         "ok": True,
         "app_version": read_version(),
+        "apply_enabled": bool(load_settings().get("apply_enabled")),
         "applying": _apply_lock.locked(),
-        "state": load_state(),
-    })
+        "daemon_alive": daemon_alive,
+        "daemon_pid": daemon_pid,
+        "daemon_status": daemon_status,
+        "daemon_progress": daemon_progress,
+        "daemon_step": daemon_step,
+        "state": state,
+        "services": services,
+    }
+    payload.update(_daemon_status_payload())
+    return jsonify(payload)
 
 
 @_bp.post("/update/check")
@@ -1308,7 +1532,16 @@ def apply():
         return redirect(url_for("update_panel.page"))
 
     if not state.get("update_available"):
-        flash("Không có bản cập nhật để áp dụng. Hãy kiểm tra lại trước.")
+        flash("Không có bản cập nhật để áp dụng. Hãy kiểm tra lại phiên bản hiện tại.")
+        return redirect(url_for("update_panel.page"))
+
+    current_version = read_version()
+    target_version = str(state.get("latest_version") or "")
+    if target_version and not is_newer(target_version, current_version):
+        state["current_version"] = current_version
+        state["update_available"] = False
+        save_state(state, config_dir)
+        flash("Panel đã là bản mới nhất, không cần cài lại.")
         return redirect(url_for("update_panel.page"))
 
     # Check if update already queued or running
@@ -1339,25 +1572,40 @@ def apply():
             flash(f"Branch không hợp lệ: {exc.message}")
             return redirect(url_for("update_panel.page"))
 
-    # Build download URL (GitHub Public HTTPS)
-    download_url = build_download_url(owner, repo, target_version, mode)
+    # Use the exact Release asset + SHA-256 recorded by the last check.
+    # Never fall back to archive/refs/tags (no checksum -> daemon rejects it).
+    download_url = str(state.get("latest_asset_url") or "")
+    checksum = str(state.get("latest_checksum") or "").strip().lower()
+    commit_sha = str(state.get("latest_commit") or "")
+    checked_tag = str(state.get("latest_version") or state.get("latest_tag") or "")
+    asset_path = urllib.parse.urlsplit(download_url).path
+    valid_release_asset = (
+        urllib.parse.urlsplit(download_url).scheme == "https"
+        and urllib.parse.urlsplit(download_url).hostname == "github.com"
+        and "/releases/download/" in asset_path
+    )
+    if (mode != "release" or not is_stable_version_tag(checked_tag)
+            or not valid_release_asset
+            or not re.match(r"^[0-9a-f]{64}$", checksum)
+            or checked_tag != target_version):
+        reason = str(state.get("latest_asset_error") or "")
+        flash("Release %s chưa sẵn sàng để cập nhật (thiếu asset .tar.gz hoặc .sha256). %s "
+              "Hãy nhấn Kiểm tra cập nhật lại." % (target_version, reason[:200]))
+        return redirect(url_for("update_panel.page"))
 
     # SECURITY: Do NOT pass token/auth_header to queue
     # GitHub Public releases work without authentication
     # If private repo needed, daemon must read encrypted token from config
 
     # Submit to queue
-    shared_dir = os.getenv("RELAY_SHARED_DIR", "/opt/relay-manager-shared")
+    shared_dir = _shared_dir()
 
     try:
-        from updater.queue import submit_update_request
-
         result = submit_update_request(
             target_version=target_version,
-            download_url=download_url,
-            mode=mode,
-            restart_command=None,  # SECURITY: daemon uses fixed command, not from request
-            auth_header=None,  # SECURITY: no secrets in queue file
+            asset_url=download_url,
+            checksum=checksum,
+            commit_sha=commit_sha,
             shared_dir=shared_dir,
         )
 
@@ -1396,7 +1644,7 @@ def _inject_update_badge():
 # ---------------------------------------------------------------------------
 
 def init_update_panel(app, cipher=None, app_dir=None, config_dir=None,
-                      start_background=True, notifier=None,
+                      shared_dir=None, start_background=True, notifier=None,
                       activity_logger=None):
     if cipher is not None:
         _config["cipher"] = cipher
@@ -1404,6 +1652,8 @@ def init_update_panel(app, cipher=None, app_dir=None, config_dir=None,
         _config["app_dir"] = app_dir
     if config_dir:
         _config["config_dir"] = config_dir
+    if shared_dir:
+        _config["shared_dir"] = shared_dir
     if notifier is not None:
         _config["notifier"] = notifier
     if activity_logger is not None:
@@ -1422,3 +1672,103 @@ def init_update_panel(app, cipher=None, app_dir=None, config_dir=None,
             args=(_config["config_dir"], _config["app_dir"]),
             daemon=True, name="update-panel-checker",
         ).start()
+
+
+@_bp.get("/update/api/commits")
+@login_required
+def api_commits():
+    """Fetch commit comparison between current and latest version."""
+    state = load_state()
+    settings = load_settings()
+    
+    current_commit = state.get("installed_commit", "")
+    latest_commit = state.get("latest_commit", "")
+    
+    if not current_commit or not latest_commit:
+        return jsonify({
+            "ok": False,
+            "error": "Không có thông tin commit để so sánh",
+            "commits": [],
+        })
+    
+    if current_commit == latest_commit:
+        return jsonify({
+            "ok": True,
+            "commits": [],
+            "total": 0,
+        })
+    
+    try:
+        owner, repo = _validate_repo(settings)
+        commits = get_commit_comparison(
+            base_commit=current_commit,
+            head_commit=latest_commit,
+            owner=owner,
+            repo=repo,
+        )
+        
+        # Format commits for frontend
+        formatted_commits = []
+        for commit in commits[:50]:  # Limit to 50 commits for display
+            commit_data = commit.get("commit", {})
+            formatted_commits.append({
+                "sha": commit.get("sha", "")[:12],
+                "full_sha": commit.get("sha", ""),
+                "message": commit_data.get("message", "").split("\n")[0],
+                "author": commit_data.get("author", {}).get("name", ""),
+                "date": commit_data.get("author", {}).get("date", ""),
+                "url": commit.get("html_url", ""),
+            })
+        
+        return jsonify({
+            "ok": True,
+            "commits": formatted_commits,
+            "total": len(commits),
+        })
+        
+    except GitHubRateLimitError as exc:
+        return jsonify({
+            "ok": False,
+            "error": "GitHub API rate limit exceeded",
+            "commits": [],
+        }), 429
+    except GitHubAPIError as exc:
+        return jsonify({
+            "ok": False,
+            "error": str(exc),
+            "commits": [],
+        }), 500
+    except Exception as exc:
+        return jsonify({
+            "ok": False,
+            "error": f"Lỗi không xác định: {exc}",
+            "commits": [],
+        }), 500
+
+
+@_bp.get("/update/api/history")
+@login_required
+def api_history():
+    """Get update history."""
+    shared_dir = _shared_dir()
+
+    try:
+        limit = int(request.args.get("limit", 10))
+        limit = max(1, min(limit, 50))  # Clamp between 1 and 50
+    except (ValueError, TypeError):
+        limit = 10
+
+    try:
+        history = get_history(shared_dir, limit=limit)
+        return jsonify({
+            "ok": True,
+            "history": history,
+            "total": len(history),
+        })
+    except Exception as exc:
+        return jsonify({
+            "ok": False,
+            "error": f"Không thể đọc lịch sử: {exc}",
+            "history": [],
+        }), 500
+

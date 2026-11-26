@@ -9,6 +9,7 @@ Contract (public GitHub Release or private release asset URL):
   target_version : tag, e.g. "v8.9.10"
   asset_url      : https://github.com/... or https://api.github.com/...
   checksum       : SHA-256 hex of the tarball (required)
+  commit_sha     : commit SHA for the release (required for version transition)
   mode           : "release" only (main-branch commits are never applied)
   timestamp      : unix seconds, request older than 5 minutes is rejected
 """
@@ -23,6 +24,7 @@ import urllib.parse
 from pathlib import Path
 
 from updater.version import parse_version
+from updater.version_transition import check_version_transition
 
 QUEUE_FILENAME = "update-queue.json"
 MAX_REQUEST_AGE_SECONDS = 300
@@ -36,6 +38,7 @@ def submit_update_request(
     target_version: str,
     asset_url: str = "",
     checksum: str = "",
+    commit_sha: str = "",
     shared_dir: str = "",
     mode: str = "release",
     asset_name: str = "",
@@ -54,6 +57,7 @@ def submit_update_request(
         "asset_url": asset_url,
         "asset_name": str(asset_name or "").strip()[:200],
         "checksum": str(checksum or "").strip().lower(),
+        "commit_sha": str(commit_sha or "").strip()[:40],
         "mode": "release",
         "timestamp": int(time.time()),
     }
@@ -99,11 +103,12 @@ def queue_file_age(shared_dir: str):
         return None
 
 
-def validate_queue_request(data: dict, current_version: str) -> tuple[bool, str]:
+def validate_queue_request(data: dict, current_version: str, shared_dir: str = "") -> tuple[bool, str]:
     """Validate a queued update request (defense in depth in the daemon).
 
     Checks: required fields, release-only mode, age/replay, checksum format,
-    GitHub HTTPS URL allow-list, version format and downgrade protection.
+    GitHub HTTPS URL allow-list, version format, downgrade protection, and
+    version transition authorization.
     """
     if not isinstance(data, dict):
         return False, "Invalid queue request"
@@ -115,6 +120,7 @@ def validate_queue_request(data: dict, current_version: str) -> tuple[bool, str]
     target_version = str(data.get("target_version") or "").strip()
     asset_url = str(data.get("asset_url") or "").strip()
     checksum = str(data.get("checksum") or "").strip()
+    commit_sha = str(data.get("commit_sha") or "").strip()[:40]
     mode = str(data.get("mode") or "")
 
     try:
@@ -143,7 +149,8 @@ def validate_queue_request(data: dict, current_version: str) -> tuple[bool, str]
     if parts.scheme != "https":
         return False, "Asset URL must use HTTPS"
     if parts.hostname not in _ALLOWED_HOSTS:
-        return False, "Asset URL host not allowed: %s" % parts.hostname
+        return False, ("Asset URL host not allowed: %s (only GitHub release "
+                       "hosts are accepted)" % parts.hostname)
     if not parts.path or ".." in asset_url:
         return False, "Suspicious asset URL"
 
@@ -152,6 +159,18 @@ def validate_queue_request(data: dict, current_version: str) -> tuple[bool, str]
     if not target_parsed or not current_parsed:
         return False, "Cannot parse version (target=%s current=%s)" % (
             target_version, current_version)
+
+    # Cross-scheme guard. The v8.9.9.65 -> v1.0.2 exception is disabled
+    # (TRANSITION_ENABLED=False); this only rejects cross-scheme targets with a
+    # clear reason. It never bypasses the downgrade check below.
+    if shared_dir:
+        transition_result = check_version_transition(
+            current_version, target_version, shared_dir, checksum, commit_sha
+        )
+        if not transition_result.allowed:
+            return False, transition_result.reason
+
+    # Downgrade protection always applies (numeric, e.g. .69 < .70, .99 < .100)
     size = max(len(target_parsed), len(current_parsed))
     left = target_parsed + (0,) * (size - len(target_parsed))
     right = current_parsed + (0,) * (size - len(current_parsed))

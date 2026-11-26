@@ -26,13 +26,17 @@ from updater.queue import (  # noqa: E402
     validate_queue_request,
 )
 
-QUEUE_URL = "https://github.com/owner/repo/archive/v9.0.0.tar.gz"
+QUEUE_URL = "https://github.com/owner/repo/releases/download/v9.0.0/relay-manager-9.0.0.tar.gz"
+CHECKSUM = "a" * 64
+COMMIT_SHA = "b" * 40
 
 
 def _request(**overrides):
     data = {
         "target_version": "v9.0.0",
-        "download_url": QUEUE_URL,
+        "asset_url": QUEUE_URL,
+        "checksum": CHECKSUM,
+        "commit_sha": COMMIT_SHA,
         "mode": "release",
         "timestamp": int(time.time()),
     }
@@ -47,7 +51,7 @@ class TestQueueSecrets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             result = submit_update_request(
                 target_version="v9.0.0",
-                download_url=QUEUE_URL,
+                asset_url=QUEUE_URL,
                 mode="release",
                 restart_command="sudo systemctl restart relay-manager.service",
                 auth_header="token ghp_SECRET123456",
@@ -69,7 +73,7 @@ class TestQueueSecrets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             submit_update_request(
                 target_version="v9.0.0",
-                download_url=QUEUE_URL,
+                asset_url=QUEUE_URL,
                 mode="release",
                 restart_command=None,
                 auth_header=None,
@@ -79,7 +83,7 @@ class TestQueueSecrets(unittest.TestCase):
                 data = json.load(f)
             self.assertEqual(
                 set(data.keys()),
-                {"target_version", "download_url", "mode", "checksum", "timestamp"},
+                {"target_version", "asset_url", "asset_name", "checksum", "commit_sha", "mode", "timestamp"},
             )
 
     @unittest.skipUnless(os.name == "posix", "POSIX file modes (NOT RUN on Windows source)")
@@ -87,7 +91,7 @@ class TestQueueSecrets(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             submit_update_request(
                 target_version="v9.0.0",
-                download_url=QUEUE_URL,
+                asset_url=QUEUE_URL,
                 mode="release",
                 restart_command=None,
                 auth_header=None,
@@ -106,7 +110,7 @@ class TestQueueRobustness(unittest.TestCase):
                 url = f"https://github.com/owner/repo/archive/{version}.tar.gz"
                 result = submit_update_request(
                     target_version=version,
-                    download_url=url,
+                    asset_url=url,
                     mode="release",
                     restart_command=None,
                     auth_header=None,
@@ -127,7 +131,7 @@ class TestQueueRobustness(unittest.TestCase):
                 try:
                     submit_update_request(
                         target_version=f"v9.0.{i}",
-                        download_url=f"https://github.com/owner/repo/archive/v9.0.{i}.tar.gz",
+                        asset_url=f"https://github.com/owner/repo/archive/v9.0.{i}.tar.gz",
                         mode="release",
                         restart_command=None,
                         auth_header=None,
@@ -151,7 +155,7 @@ class TestQueueRobustness(unittest.TestCase):
         missing = os.path.join(tempfile.gettempdir(), "no-such-dir-relay-test")
         result = submit_update_request(
             target_version="v9.0.0",
-            download_url=QUEUE_URL,
+            asset_url=QUEUE_URL,
             mode="release",
             restart_command=None,
             auth_header=None,
@@ -167,7 +171,7 @@ class TestValidation(unittest.TestCase):
     def test_downgrade_rejected(self):
         ok, err = validate_queue_request(
             _request(target_version="v8.9.9",
-                     download_url="https://github.com/o/r/archive/v8.9.9.tar.gz"),
+                     asset_url="https://github.com/o/r/archive/v8.9.9.tar.gz"),
             current_version="v9.0.0",
         )
         self.assertFalse(ok)
@@ -197,7 +201,7 @@ class TestValidation(unittest.TestCase):
 
     def test_non_github_url_rejected(self):
         ok, err = validate_queue_request(
-            _request(download_url="https://evil.example/malware.tar.gz"),
+            _request(asset_url="https://evil.example/malware.tar.gz"),
             current_version="v8.0.0",
         )
         self.assertFalse(ok)
@@ -205,7 +209,7 @@ class TestValidation(unittest.TestCase):
 
     def test_path_traversal_url_rejected(self):
         ok, err = validate_queue_request(
-            _request(download_url="https://github.com/o/../../../etc/passwd"),
+            _request(asset_url="https://github.com/o/../../../etc/passwd"),
             current_version="v8.0.0",
         )
         self.assertFalse(ok)
@@ -231,7 +235,8 @@ class TestValidation(unittest.TestCase):
         self.assertEqual(parse_version("v1.2.3"), (1, 2, 3))
         self.assertEqual(parse_version("v8.9.9.65"), (8, 9, 9, 65))
         self.assertGreater(parse_version("v9.0.0"), parse_version("v8.9.9"))
-        self.assertEqual(parse_version("no-digits"), (0,))
+        # Unparseable versions return () so is_newer/same_version fail closed.
+        self.assertEqual(parse_version("no-digits"), ())
 
 
 def _read(rel):
@@ -276,7 +281,9 @@ class TestSystemdHardening(unittest.TestCase):
         ]
         joined = "\n".join(active)
         self.assertNotIn("CAP_SYS_ADMIN", joined)
-        self.assertIn("NoNewPrivileges=true", content)
+        # NoNewPrivileges=true is REMOVED due to conflict with sudo NOPASSWD
+        # (NoNewPrivileges blocks ALL privilege escalation, including sudo)
+        # The daemon needs sudo to restart relay-manager.service via sudoers
         self.assertIn("ProtectSystem=strict", content)
         self.assertIn("sudoers", content.lower())
 

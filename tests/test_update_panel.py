@@ -39,7 +39,8 @@ def _iso(minutes_ago=0):
 class VersionTests(unittest.TestCase):
     def test_parse_version(self):
         self.assertEqual(up.parse_version("v8.9.10"), (8, 9, 10))
-        self.assertEqual(up.parse_version("release-2.0"), (2, 0))
+        self.assertEqual(up.parse_version("release-2.0"), ())
+        self.assertEqual(up.parse_version("test-v8.9.9.68"), ())
         self.assertEqual(up.parse_version("no digits"), ())
         self.assertEqual(up.parse_version(None), ())
 
@@ -89,6 +90,8 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(settings["enabled"])
         self.assertFalse(settings["apply_enabled"])
         self.assertEqual(settings["branch"], "main")
+        self.assertEqual(settings["repo_owner"], "Luanhoangkaki")
+        self.assertEqual(settings["repo_name"], "RelayManager")
         self.assertEqual(settings["mode"], "release")
         self.assertEqual(settings["token_enc"], "")
 
@@ -246,6 +249,8 @@ class RunCheckTests(unittest.TestCase):
 
     def test_success_updates_state(self):
         remote = {"version": "v8.9.10", "tag": "v8.9.10", "commit": "",
+                  "asset_url": "https://example.test/a.tar.gz",
+                  "checksum": "a" * 64,
                   "url": "https://example.test", "published_at": _iso(),
                   "notes": "release notes"}
         with mock.patch.object(up, "fetch_remote_info", return_value=remote):

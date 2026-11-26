@@ -1,13 +1,18 @@
 #!/bin/bash
-# migrate_to_updater.sh — Migrate existing /opt/relay-manager to blue/green with standalone updater
+# migrate_to_updater.sh — Setup helper for /opt/relay-manager-shared and updater daemon
+#
+# COMPATIBILITY: Works with in-place per-file update mechanism (execute_update).
+# Does NOT create Blue/Green symlink structure. Does NOT move /opt/relay-manager.
+# Does NOT move database, config, or venv. Only creates shared directory for IPC.
 #
 # SAFETY: Pre-checks, data preservation, SQLite WAL handling, clear rollback path
 # Run ONLY on production VPS with existing /opt/relay-manager installation.
 #
 # VERIFIED PRODUCTION STATE:
-# - /opt/relay-manager exists (installed manually, no .git)
-# - No VERSION file exists (version tracking not set up)
+# - /opt/relay-manager exists (installed manually, real directory, no symlink)
+# - VERSION file may or may not exist
 # - Service running: relay-manager.service
+# - SQLite at /opt/relay-manager/data/relay.db (NOT relay-manager.db)
 # - SQLite may be in WAL mode with .db-wal and .db-shm files
 # - Runtime data actively being written during migration
 
@@ -46,39 +51,50 @@ log "=== PRE-FLIGHT CHECKS ==="
 # Must run as root
 [[ $EUID -eq 0 ]] || die "Must run as root"
 
-# App dir must exist
+# App dir must exist and must NOT be a symlink
 [[ -d "$APP_DIR" ]] || die "$APP_DIR does not exist"
+if [[ -L "$APP_DIR" ]]; then
+    die "$APP_DIR is a symlink. This script requires a real directory (in-place update model)."
+fi
 
 # Check systemd service
 if ! systemctl is-active --quiet relay-manager.service; then
     die "relay-manager.service is not running. Start it before migration."
 fi
 
-# Detect current version (no VERSION file exists in production)
+# Detect current version
 log "Detecting current version..."
 if [[ -f "$APP_DIR/VERSION" ]]; then
     CURRENT_VERSION=$(cat "$APP_DIR/VERSION")
     log "Found VERSION file: $CURRENT_VERSION"
 else
-    warn "No VERSION file found (expected in verified production)"
-    # Try to detect from main.py
-    if grep -q "FALLBACK_VERSION.*v8\.9\.9\.65" "$APP_DIR/app/main.py" 2>/dev/null; then
+    warn "No VERSION file found"
+    # Try to detect from main.py fallback
+    if grep -q "v8\.9\.9\.65" "$APP_DIR/app/main.py" 2>/dev/null; then
         CURRENT_VERSION="v8.9.9.65"
         log "Detected from main.py: $CURRENT_VERSION"
     else
         # Prompt user to specify version
-        read -p "Enter current version (e.g., v8.9.9.65): " CURRENT_VERSION
+        read -p "Enter current version (e.g., v8.9.9.66): " CURRENT_VERSION
         [[ -n "$CURRENT_VERSION" ]] || die "Version required for migration"
     fi
 fi
 
 log "Current version: $CURRENT_VERSION"
 
-# Check SQLite database and WAL mode
-DB_PATH="$APP_DIR/data/relay-manager.db"
+# Check SQLite database with CORRECT name: relay.db (Bug 3 fix)
+DB_PATH="$APP_DIR/data/relay.db"
 if [[ -f "$DB_PATH" ]]; then
     WAL_MODE=$(sqlite3 "$DB_PATH" "PRAGMA journal_mode;" 2>/dev/null || echo "unknown")
     log "SQLite journal mode: $WAL_MODE"
+
+    # Verify database integrity before migration
+    log "Checking database integrity..."
+    INTEGRITY=$(sqlite3 "$DB_PATH" "PRAGMA integrity_check;" 2>/dev/null || echo "FAIL")
+    if [[ "$INTEGRITY" != "ok" ]]; then
+        die "Database integrity check failed: $INTEGRITY"
+    fi
+    log "Database integrity: OK"
 
     if [[ "$WAL_MODE" == "wal" ]]; then
         warn "SQLite is in WAL mode - will preserve .db-wal and .db-shm files"
@@ -90,13 +106,13 @@ if [[ -f "$DB_PATH" ]]; then
         fi
     fi
 else
-    warn "Database not found at $DB_PATH"
+    warn "Database not found at $DB_PATH (expected relay.db, NOT relay-manager.db)"
 fi
 
-# Check disk space (need 3x app size: backup + old + new structure)
+# Check disk space (need 2x app size: backup + shared structure)
 APP_SIZE=$(du -sb "$APP_DIR" | cut -f1)
 AVAILABLE=$(df --output=avail -B1 /opt | tail -1)
-REQUIRED=$((APP_SIZE * 3))
+REQUIRED=$((APP_SIZE * 2))
 
 log "Disk space check:"
 log "  App size: $(numfmt --to=iec $APP_SIZE)"
@@ -107,24 +123,26 @@ if [[ $AVAILABLE -lt $REQUIRED ]]; then
     die "Insufficient disk space: need $(numfmt --to=iec $REQUIRED), have $(numfmt --to=iec $AVAILABLE)"
 fi
 
-# Inventory runtime files outside standard directories
-log "Scanning for runtime files outside standard directories..."
-EXTERNAL_FILES=$(find /opt -maxdepth 2 \( -name '*relay-agent*' -o -name '*relay-china-probe*' -o -name '*relay*' \) \
-    ! -path "$APP_DIR/*" -type f 2>/dev/null || true)
+# Check Python version
+PYTHON_VERSION=$(python3 -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>/dev/null || echo "0.0")
+PYTHON_MAJOR=$(echo "$PYTHON_VERSION" | cut -d. -f1)
+PYTHON_MINOR=$(echo "$PYTHON_VERSION" | cut -d. -f2)
 
-if [[ -n "$EXTERNAL_FILES" ]]; then
-    warn "Found external runtime files:"
-    echo "$EXTERNAL_FILES"
-    warn "These will NOT be automatically migrated to shared directory"
-    read -p "Continue migration? [y/N] " -n 1 -r
-    echo
-    [[ $REPLY =~ ^[Yy]$ ]] || die "Migration aborted by user"
+if [[ $PYTHON_MAJOR -lt 3 ]] || [[ $PYTHON_MAJOR -eq 3 && $PYTHON_MINOR -lt 10 ]]; then
+    die "Python 3.10+ required, found $PYTHON_VERSION"
 fi
 
-# Check Python version
-PYTHON_VERSION=$(python3 --version 2>&1 | grep -oP '\d+\.\d+' || echo "0.0")
-if [[ $(echo "$PYTHON_VERSION < 3.10" | bc -l) -eq 1 ]]; then
-    die "Python 3.10+ required, found $PYTHON_VERSION"
+# Check venv Python matches or is newer
+if [[ -f "$APP_DIR/venv/bin/python3" ]]; then
+    VENV_PYTHON_VERSION=$("$APP_DIR/venv/bin/python3" -c "import sys; print('%d.%d' % sys.version_info[:2])" 2>/dev/null || echo "0.0")
+    VENV_PYTHON_MAJOR=$(echo "$VENV_PYTHON_VERSION" | cut -d. -f1)
+    VENV_PYTHON_MINOR=$(echo "$VENV_PYTHON_VERSION" | cut -d. -f2)
+    log "Venv Python version: $VENV_PYTHON_VERSION"
+    if [[ $VENV_PYTHON_MAJOR -lt 3 ]] || [[ $VENV_PYTHON_MAJOR -eq 3 && $VENV_PYTHON_MINOR -lt 10 ]]; then
+        warn "Venv Python $VENV_PYTHON_VERSION < 3.10. Updater may fail. Consider recreating venv."
+    fi
+else
+    warn "No venv found at $APP_DIR/venv. Updater daemon expects venv in app directory."
 fi
 
 log "Pre-flight checks passed"
@@ -139,21 +157,47 @@ echo
 
 log "=== STOPPING SERVICE FOR DATA CONSISTENCY ==="
 
+# If the script exits for any reason after this point (die, set -e, Ctrl-C)
+# while the Panel is down, bring it back up so the host is not left offline.
+PANEL_STOPPED=0
+restore_panel_on_exit() {
+    local rc=$?
+    if [[ $PANEL_STOPPED -eq 1 ]]; then
+        echo "[WARN] Migration exited (code $rc) with Panel stopped - restarting relay-manager.service..." >&2
+        if ! systemctl start relay-manager.service; then
+            echo "[ERROR] Could not restart relay-manager.service - start it manually" >&2
+        fi
+    fi
+    exit $rc
+}
+trap restore_panel_on_exit EXIT
+
 log "Stopping relay-manager.service to ensure data integrity..."
+PANEL_STOPPED=1
 systemctl stop relay-manager.service
 
-# Wait for SQLite WAL checkpoint
+# Wait for SQLite WAL checkpoint with CORRECT database name
 if [[ "$WAL_MODE" == "wal" ]] && [[ -f "$DB_PATH" ]]; then
     log "Waiting for SQLite WAL checkpoint..."
     sleep 2
 
-    # Force checkpoint
-    sqlite3 "$DB_PATH" "PRAGMA wal_checkpoint(TRUNCATE);" 2>/dev/null || warn "WAL checkpoint failed"
+    # Force checkpoint on the CORRECT database
+    CHECKPOINT_RESULT=$(sqlite3 "$DB_PATH" "PRAGMA wal_checkpoint(TRUNCATE);" 2>&1)
+    CHECKPOINT_EXIT=$?
+
+    if [[ $CHECKPOINT_EXIT -ne 0 ]]; then
+        die "WAL checkpoint failed: $CHECKPOINT_RESULT"
+    fi
+
+    log "WAL checkpoint completed: $CHECKPOINT_RESULT"
 
     # Verify WAL files
     if [[ -f "$DB_PATH-wal" ]]; then
-        WAL_SIZE=$(stat -f%z "$DB_PATH-wal" 2>/dev/null || stat -c%s "$DB_PATH-wal" 2>/dev/null || echo 0)
+        WAL_SIZE=$(stat -c%s "$DB_PATH-wal" 2>/dev/null || echo 0)
         log "WAL file size: $WAL_SIZE bytes"
+        if [[ $WAL_SIZE -gt 0 ]]; then
+            warn "WAL file still has data after checkpoint - may indicate active transactions"
+        fi
     fi
 fi
 
@@ -173,7 +217,7 @@ log "Creating backup: $BACKUP_FILE"
 # Backup entire directory with all runtime data
 tar -czf "$BACKUP_FILE" -C /opt relay-manager
 
-BACKUP_SIZE=$(stat -f%z "$BACKUP_FILE" 2>/dev/null || stat -c%s "$BACKUP_FILE" 2>/dev/null)
+BACKUP_SIZE=$(stat -c%s "$BACKUP_FILE" 2>/dev/null)
 log "Backup completed: $(numfmt --to=iec $BACKUP_SIZE)"
 
 # Verify backup integrity
@@ -184,108 +228,40 @@ fi
 log "Backup verified: $BACKUP_FILE"
 
 # ============================================================================
-# CREATE SHARED RUNTIME DIRECTORY
+# CREATE SHARED IPC DIRECTORY (NO DATA MOVE)
 # ============================================================================
 
-log "=== CREATING SHARED RUNTIME DIRECTORY ==="
+log "=== CREATING SHARED IPC DIRECTORY ==="
 
-mkdir -p "$SHARED_DIR"/{config,data,logs,backups}
-
-log "Moving runtime directories to shared (data preservation)..."
-
-# Move config (encrypted tokens, settings)
-if [[ -d "$APP_DIR/config" ]]; then
-    log "  Moving config..."
-    cp -a "$APP_DIR/config" "$SHARED_DIR/"
-    # Keep original until verified
+# Create shared structure if it doesn't exist
+if [[ -d "$SHARED_DIR" ]]; then
+    warn "$SHARED_DIR already exists. Using existing directory."
+else
+    mkdir -p "$SHARED_DIR/backups"
+    log "Created $SHARED_DIR with subdirectories"
 fi
 
-# Move data (SQLite database with WAL/SHM files)
-if [[ -d "$APP_DIR/data" ]]; then
-    log "  Moving data..."
-    cp -a "$APP_DIR/data" "$SHARED_DIR/"
-
-    # Verify SQLite database integrity
-    if [[ -f "$SHARED_DIR/data/relay-manager.db" ]]; then
-        if sqlite3 "$SHARED_DIR/data/relay-manager.db" "PRAGMA integrity_check;" | grep -q "ok"; then
-            log "  SQLite integrity check: OK"
-        else
-            die "SQLite integrity check failed after copy"
-        fi
-    fi
+# Set correct ownership (only on new shared directory, not production data)
+if id -u relay >/dev/null 2>&1; then
+    chown -R relay:relay "$SHARED_DIR"
+    log "Set ownership: relay:relay on $SHARED_DIR"
+else
+    warn "User 'relay' not found. Skipping chown. Adjust ownership manually."
 fi
 
-# Move logs
-if [[ -d "$APP_DIR/logs" ]]; then
-    log "  Moving logs..."
-    cp -a "$APP_DIR/logs" "$SHARED_DIR/"
-fi
-
-# Move backups if exists
-if [[ -d "$APP_DIR/backups" ]]; then
-    log "  Moving backups..."
-    cp -a "$APP_DIR/backups" "$SHARED_DIR/"
-fi
-
-# Copy venv to shared (deployment will use this)
-if [[ -d "$APP_DIR/venv" ]]; then
-    log "  Copying venv..."
-    cp -a "$APP_DIR/venv" "$SHARED_DIR/"
-fi
-
-# Set correct ownership
-chown -R relay:relay "$SHARED_DIR"
 chmod 750 "$SHARED_DIR"
-chmod 700 "$SHARED_DIR/config"  # Sensitive data
 
-log "Shared directory created and populated"
+log "Shared IPC directory ready at $SHARED_DIR"
+log "NOTE: Database, data, logs, config, venv remain in $APP_DIR (in-place update model)"
 
 # ============================================================================
-# CONVERT TO BLUE/GREEN STRUCTURE
+# CREATE VERSION FILE IF MISSING
 # ============================================================================
 
-log "=== CONVERTING TO BLUE/GREEN STRUCTURE ==="
-
-VERSIONED_DIR="/opt/relay-manager-$CURRENT_VERSION"
-
-# Check if versioned dir already exists
-if [[ -e "$VERSIONED_DIR" ]]; then
-    die "$VERSIONED_DIR already exists. Manual cleanup required."
-fi
-
-log "Renaming $APP_DIR to $VERSIONED_DIR..."
-mv "$APP_DIR" "$VERSIONED_DIR"
-
-# Remove original data directories (now in shared)
-log "Removing original data directories from app (now in shared)..."
-rm -rf "$VERSIONED_DIR/config" "$VERSIONED_DIR/data" "$VERSIONED_DIR/logs"
-
-# Create symlinks pointing to shared
-log "Creating symlinks to shared directories..."
-ln -sf "$SHARED_DIR/config" "$VERSIONED_DIR/config"
-ln -sf "$SHARED_DIR/data" "$VERSIONED_DIR/data"
-ln -sf "$SHARED_DIR/logs" "$VERSIONED_DIR/logs"
-
-# Create main symlink
-log "Creating main symlink: $APP_DIR -> $VERSIONED_DIR"
-ln -sf "$VERSIONED_DIR" "$APP_DIR"
-
-# Create VERSION file if missing
-if [[ ! -f "$VERSIONED_DIR/VERSION" ]]; then
+if [[ ! -f "$APP_DIR/VERSION" ]]; then
     log "Creating VERSION file: $CURRENT_VERSION"
-    echo "$CURRENT_VERSION" > "$VERSIONED_DIR/VERSION"
+    echo "$CURRENT_VERSION" > "$APP_DIR/VERSION"
 fi
-
-# Verify symlink structure
-if [[ ! -L "$APP_DIR" ]]; then
-    die "Failed to create main symlink"
-fi
-
-if [[ $(readlink -f "$APP_DIR") != "$VERSIONED_DIR" ]]; then
-    die "Symlink points to wrong target"
-fi
-
-log "Blue/green structure created successfully"
 
 # ============================================================================
 # INSTALL UPDATER SERVICE
@@ -326,23 +302,29 @@ log "=== CONFIGURING SUDOERS (RESTRICTED) ==="
 
 SUDOERS_FILE="/etc/sudoers.d/relay-updater"
 
-log "Creating restricted sudoers configuration..."
-cat > "$SUDOERS_FILE" <<'EOF'
+if [[ -f "$SUDOERS_FILE" ]]; then
+    log "Sudoers file already exists: $SUDOERS_FILE"
+else
+    log "Creating restricted sudoers configuration..."
+    cat > "$SUDOERS_FILE" <<'EOF'
 # Allow relay user to restart relay-manager service ONLY
 # NO wildcards - fixed command only
 relay ALL=(ALL) NOPASSWD: /bin/systemctl restart relay-manager.service
 relay ALL=(ALL) NOPASSWD: /bin/systemctl status relay-manager.service
+relay ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart relay-manager.service
+relay ALL=(ALL) NOPASSWD: /usr/bin/systemctl status relay-manager.service
 EOF
 
-chmod 0440 "$SUDOERS_FILE"
+    chmod 0440 "$SUDOERS_FILE"
 
-# Validate sudoers syntax
-if ! visudo -cf "$SUDOERS_FILE"; then
-    rm -f "$SUDOERS_FILE"
-    die "Invalid sudoers configuration"
+    # Validate sudoers syntax
+    if ! visudo -cf "$SUDOERS_FILE"; then
+        rm -f "$SUDOERS_FILE"
+        die "Invalid sudoers configuration"
+    fi
+
+    log "Sudoers configured (restricted to specific commands)"
 fi
-
-log "Sudoers configured (restricted to specific commands)"
 
 # ============================================================================
 # RESTART AND VERIFY
@@ -351,9 +333,17 @@ log "Sudoers configured (restricted to specific commands)"
 log "=== RESTARTING AND VERIFYING ==="
 
 log "Starting relay-manager.service..."
-systemctl start relay-manager.service
+if ! systemctl start relay-manager.service; then
+    die "Failed to start relay-manager.service"
+fi
+PANEL_STOPPED=0
 
 sleep 5
+
+# Verify Panel service is running
+if ! systemctl is-active --quiet relay-manager.service; then
+    die "relay-manager.service failed to start after migration"
+fi
 
 # Health check
 log "Running health check..."
@@ -368,11 +358,21 @@ if echo "$HEALTH_RESPONSE" | grep -q "relay-manager"; then
     log "  PID: $PID_FROM_API"
 
     if [[ "$VERSION_FROM_API" != "$CURRENT_VERSION" ]]; then
-        warn "Version mismatch: expected $CURRENT_VERSION, got $VERSION_FROM_API"
+        die "Version mismatch: expected $CURRENT_VERSION, got $VERSION_FROM_API"
     fi
 else
     die "Health check failed: $HEALTH_RESPONSE"
 fi
+
+# Verify updater daemon is running
+sleep 2
+if ! systemctl is-active --quiet relay-updater.service; then
+    warn "relay-updater.service is not running"
+    journalctl -u relay-updater.service --no-pager -n 20
+    die "Migration incomplete: updater daemon failed to start"
+fi
+
+log "${GREEN}✓${NC} relay-updater.service is running"
 
 # ============================================================================
 # SUMMARY
@@ -383,9 +383,12 @@ log "=========================================="
 log "MIGRATION COMPLETED SUCCESSFULLY"
 log "=========================================="
 echo ""
-log "Structure:"
-log "  Current:  $APP_DIR -> $VERSIONED_DIR"
-log "  Shared:   $SHARED_DIR"
+log "Structure (in-place update model):"
+log "  App:      $APP_DIR (real directory, NOT symlink)"
+log "  Shared:   $SHARED_DIR (IPC: queue, heartbeat, backups)"
+log "  Database: $APP_DIR/data/relay.db (stays in place)"
+log "  Config:   $APP_DIR/config (original, used by all services)"
+log "  Venv:     $APP_DIR/venv (original, used by all services)"
 log "  Backup:   $BACKUP_FILE"
 echo ""
 log "Services:"
@@ -400,8 +403,10 @@ log "  4. Test update with a new release"
 echo ""
 log "Rollback instructions (if needed):"
 log "  1. Stop services: systemctl stop relay-manager relay-updater"
-log "  2. Remove new structure: rm -rf $VERSIONED_DIR $APP_DIR $SHARED_DIR"
-log "  3. Restore backup: tar -xzf $BACKUP_FILE -C /opt"
-log "  4. Start service: systemctl start relay-manager"
+log "  2. Disable updater: systemctl disable relay-updater"
+log "  3. Restore from backup: tar -xzf $BACKUP_FILE -C /opt"
+log "  4. Remove shared directory: rm -rf $SHARED_DIR"
+log "  5. Remove sudoers: rm -f /etc/sudoers.d/relay-updater"
+log "  6. Start Panel: systemctl start relay-manager"
 echo ""
 log "Migration log: $MIGRATION_LOG"

@@ -221,14 +221,28 @@ def default_settings():
         "traffic_reset_grace_minutes": 30,
     }
 
+# Cached at startup - process identity for health check verification
+_APP_VERSION_CACHED = None
+_APP_STARTED_AT = None
+
 def read_app_version():
-    # Single source of truth: VERSION file at the project root (updated by git).
+    """Return cached version set at process start, never re-read from disk."""
+    return _APP_VERSION_CACHED or "v8.9.9.65"
+
+def _init_app_version():
+    """Cache version once at startup. Bug 4 fix: VERSION from disk must not change running process identity."""
+    global _APP_VERSION_CACHED, _APP_STARTED_AT
     try:
         with open(os.path.join(APP_DIR, "VERSION"), "r", encoding="utf-8") as f:
             value = f.read().strip()
-        return value or "v8.9.9.65"
+        _APP_VERSION_CACHED = value or "v8.9.9.65"
     except Exception:
-        return "v8.9.9.65"
+        _APP_VERSION_CACHED = "v8.9.9.65"
+    # Sub-second precision: the updater compares this against the restart time,
+    # and int truncation could make a fresh process look older than the restart.
+    _APP_STARTED_AT = round(datetime.now(timezone.utc).timestamp(), 6)
+
+_init_app_version()
 
 def load_settings():
     data = default_settings()
@@ -3674,13 +3688,18 @@ def health():
 
 @app.get("/api/version")
 def api_version():
-    """Enhanced health endpoint with version/PID for updater verification."""
-    version = read_app_version()
+    """Enhanced health endpoint with version/PID/started_at for updater verification.
+
+    Bug 4 fix: Returns cached version + started_at. The old process never reports
+    the new version just because VERSION file changed on disk. Health check can
+    verify the process actually restarted by comparing started_at > restart_time.
+    """
     return jsonify({
         "ok": True,
         "service": "relay-manager",
-        "version": version,
-        "pid": os.getpid()
+        "version": read_app_version(),
+        "pid": os.getpid(),
+        "started_at": _APP_STARTED_AT
     })
 
 @app.route("/login", methods=["GET", "POST"])

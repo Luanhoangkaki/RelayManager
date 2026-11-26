@@ -10,8 +10,8 @@ Group=relay
 WorkingDirectory=/opt/relay-manager
 
 # Daemon runs independently from Gunicorn
-ExecStart=/opt/relay-manager-shared/venv/bin/python -m updater.daemon \
-    --config-dir=/opt/relay-manager-shared/config \
+ExecStart=/opt/relay-manager/venv/bin/python -m updater.daemon \
+    --config-dir=/opt/relay-manager/config \
     --shared-dir=/opt/relay-manager-shared \
     --log-level=INFO
 
@@ -20,15 +20,17 @@ Restart=on-failure
 RestartSec=10s
 
 # Security hardening (principle of least privilege)
-NoNewPrivileges=true
+# KHÔNG bật NoNewPrivileges: daemon cần gọi sudo systemctl restart relay-manager.service
+# (qua sudoers ở dưới). NoNewPrivileges sẽ chặn sudo escalate quyền.
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 
 # Allow writes to shared directory for queue, backups, logs
 ReadWritePaths=/opt/relay-manager-shared
-# Allow writes to /opt for staging new versions
-ReadWritePaths=/opt
+# Allow in-place per-file updates of the app directory only (staging and
+# backups live in /opt/relay-manager-shared; the deployer skips data/config/venv)
+ReadWritePaths=/opt/relay-manager
 
 # NO CAP_SYS_ADMIN - use sudoers for systemctl restart instead
 # Daemon calls: sudo systemctl restart relay-manager.service

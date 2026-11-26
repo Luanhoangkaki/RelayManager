@@ -19,12 +19,16 @@ Safety model
 from __future__ import annotations
 
 import ast
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows source/test environments
+    fcntl = None
 import hashlib
 import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -87,6 +91,13 @@ SHARED_SERVICE_FILES = (
 _VERSION_RE = re.compile(r"^v?\d+(?:\.\d+){1,3}$")
 _CHECKSUM_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ALLOWED_URL_HOSTS = {"github.com", "api.github.com"}
+# GitHub serves Release assets via a redirect to these CDN hosts. They are
+# accepted ONLY as redirect targets, never as the initial queue URL.
+_ALLOWED_REDIRECT_HOSTS = _ALLOWED_URL_HOSTS | {
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+}
 
 
 @dataclass
@@ -138,7 +149,13 @@ def acquire_deploy_lock(shared_dir: str) -> int:
     lock_path = Path(shared_dir) / "deploy.lock"
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:  # Windows: non-blocking lock on byte 0 (per handle)
+            import msvcrt
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+        os.lseek(lock_fd, 0, os.SEEK_SET)
         os.write(lock_fd, str(os.getpid()).encode())
         return lock_fd
     except (IOError, OSError):
@@ -148,7 +165,15 @@ def acquire_deploy_lock(shared_dir: str) -> int:
 
 def release_deploy_lock(lock_fd: int):
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        else:
+            import msvcrt
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+    except Exception:
+        pass
+    try:
         os.close(lock_fd)
     except Exception:
         pass
@@ -192,20 +217,133 @@ def _validate_asset_url(url: str):
         raise DeploymentError("URL gói Release không hợp lệ")
 
 
-def _write_json_atomic(path: Path, data: dict):
+def _fsync_dir(directory: Path, strict: bool = False):
+    """fsync a directory so a rename/unlink inside it survives power loss.
+
+    POSIX only; Windows cannot open directories with os.open (no-op there).
+    When strict=True, raises on failure (used for critical journal writes).
+    When strict=False, logs warnings but continues (used for cleanup).
+    """
+    if os.name != "posix":
+        return
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError as exc:
+        if strict:
+            raise
+        logger.warning("Cannot open dir for fsync %s: %s", directory, exc)
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if strict:
+            raise
+        logger.warning("Directory fsync failed %s: %s", directory, exc)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_json_atomic(path: Path, data: dict, strict: bool = False):
+    """Durable atomic write: temp file -> flush+fsync -> rename -> fsync dir.
+
+    When strict=True, file and directory fsync failures raise exceptions
+    (used for critical journal writes before production changes).
+    When strict=False, continues despite fsync warnings (used for state/heartbeat).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
     fd = os.open(temp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temp_path, path)
+        _fsync_dir(path.parent, strict=strict)
     except Exception:
         try:
             os.unlink(temp_path)
         except OSError:
             pass
         raise
+
+
+# ---------------------------------------------------------------------------
+# Transaction journal (crash recovery)
+# ---------------------------------------------------------------------------
+
+TRANSACTION_FILENAME = "update-transaction.json"
+# Phases in which production files may already differ from the backup.
+_MUTATING_PHASES = frozenset({"deploy", "restart", "health", "rollback"})
+# Phases after which every release file was written (new code may be live).
+_DEPLOYED_PHASES = frozenset({"restart", "health"})
+PHASE_ROLLBACK_FAILED = "rollback_failed"
+
+
+def _journal_path(shared_dir) -> Path:
+    return Path(shared_dir) / TRANSACTION_FILENAME
+
+
+def read_transaction(shared_dir) -> dict | None:
+    """Return the pending transaction journal, or None if there is none.
+
+    An unreadable/corrupt journal is reported as phase "unknown" so callers
+    fail closed instead of silently ignoring it.
+    """
+    path = _journal_path(shared_dir)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return {"phase": "unknown", "error": str(exc)}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {"phase": "unknown", "error": "journal JSON hỏng"}
+    if not isinstance(data, dict):
+        return {"phase": "unknown", "error": "journal không phải object"}
+    return data
+
+
+def _journal_write(shared_dir, phase: str, strict: bool = True, **fields):
+    """Atomically record the current phase (merging previous fields).
+
+    strict=True raises on failure including fsync errors (used before production
+    is touched, so the update is refused when it cannot be journaled durably).
+    strict=False only logs warnings (used during recovery/cleanup).
+    """
+    try:
+        data = read_transaction(shared_dir) or {}
+        if data.get("phase") == "unknown":
+            data = {}
+        data.update(fields)
+        data["phase"] = phase
+        data["updated_at"] = _now()
+        data["pid"] = os.getpid()
+        _write_json_atomic(_journal_path(shared_dir), data, strict=strict)
+    except Exception as exc:
+        if strict:
+            raise DeploymentError("Không ghi được transaction journal: %s" % exc)
+        logger.warning("Cannot update transaction journal (%s): %s", phase, exc)
+
+
+def _journal_clear(shared_dir):
+    """Remove journal and fsync the directory (strict=False for cleanup).
+
+    Directory fsync failure is logged but does not prevent clearing.
+    The journal is already unlinked, so resurrection risk is low.
+    """
+    try:
+        _journal_path(shared_dir).unlink()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        logger.warning("Cannot remove transaction journal: %s", exc)
+        return
+    # Make the unlink durable: otherwise a power loss right after a
+    # successful update could resurrect the journal and trigger a rollback.
+    _fsync_dir(Path(shared_dir), strict=False)
 
 
 def _extract_all(tar: tarfile.TarFile, dest: Path):
@@ -252,6 +390,27 @@ def _extract_all(tar: tarfile.TarFile, dest: Path):
 # Download / extract / verify
 # ---------------------------------------------------------------------------
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to HTTPS GitHub hosts, at most 5 hops."""
+
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            parts = urllib.parse.urlsplit(newurl)
+        except ValueError:
+            raise DeploymentError("Redirect URL không hợp lệ") from None
+        if parts.scheme != "https" or parts.hostname not in _ALLOWED_REDIRECT_HOSTS:
+            raise DeploymentError(
+                "Chặn redirect không an toàn tới %s://%s"
+                % (parts.scheme, parts.hostname))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_download_opener():
+    return urllib.request.build_opener(_SafeRedirectHandler)
+
+
 def download_tarball(url: str, auth_header: str | None, dest: Path,
                      timeout: int = 300) -> None:
     """Download the release tarball, enforcing HTTPS GitHub and a size limit."""
@@ -262,10 +421,11 @@ def download_tarball(url: str, auth_header: str | None, dest: Path,
     })
     if auth_header:
         # The daemon never puts the token in the queue; it reads it from config.
-        request.add_header("Authorization", auth_header)
+        # Unredirected: the token must never be forwarded to the CDN host.
+        request.add_unredirected_header("Authorization", auth_header)
 
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _build_download_opener().open(request, timeout=timeout) as response:
             length = response.headers.get("Content-Length")
             if length and int(length) > MAX_TARBALL_SIZE:
                 raise DeploymentError(
@@ -633,10 +793,42 @@ def deploy_package_files(root: Path, files: list, app_dir: Path):
         shutil.copy2(source, dest)
 
 
-def _run_restart(command: str):
+# The ONLY commands the updater may execute to restart the Web Panel.
+ALLOWED_RESTART_ARGV = (
+    ("sudo", "systemctl", "restart", "relay-manager.service"),
+    ("systemctl", "restart", "relay-manager.service"),
+    ("/usr/bin/sudo", "/usr/bin/systemctl", "restart", "relay-manager.service"),
+    ("/usr/bin/systemctl", "restart", "relay-manager.service"),
+)
+
+
+def _restart_argv(command):
+    """Parse and validate a restart command against the fixed allowlist.
+
+    Returns the argv list, or None when the command is empty, unparsable or
+    not allow-listed (same contract as app.update_panel._restart_argv).
+    """
+    if isinstance(command, (list, tuple)):
+        argv = [str(part) for part in command]
+    else:
+        try:
+            argv = shlex.split(str(command or ""))
+        except ValueError:
+            return None
+    if not argv or tuple(argv) not in ALLOWED_RESTART_ARGV:
+        return None
+    return argv
+
+
+def _run_restart(command):
+    """Run the fixed restart command WITHOUT a shell (argv list only)."""
+    argv = _restart_argv(command)
+    if argv is None:
+        raise DeploymentError(
+            "Lệnh restart không được phép (chỉ restart relay-manager.service)")
     subprocess.run(
-        command,
-        shell=True,
+        argv,
+        shell=False,
         check=True,
         timeout=60,
         stdout=subprocess.DEVNULL,
@@ -644,29 +836,87 @@ def _run_restart(command: str):
     )
 
 
+def _fetch_version_info(url: str, timeout: int = 5):
+    """Single GET of /api/version. Returns the parsed dict, or None."""
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if response.status != 200:
+                return None
+            data = json.loads(response.read(64 * 1024))
+    except Exception as exc:
+        logger.debug("Version probe failed: %s", exc)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _valid_pid(pid) -> bool:
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
+def _current_pid(url: str) -> int:
+    """PID currently reported by the panel (0 if unreachable/invalid)."""
+    data = _fetch_version_info(url)
+    pid = data.get("pid") if data else None
+    return pid if _valid_pid(pid) else 0
+
+
+def _started_after(started_at, restart_timestamp) -> bool:
+    """True if the reported process start is not before the restart.
+
+    Integer started_at (older builds) was truncated to the second, so it is
+    compared at second granularity; a process restarted within the same second
+    as restart_timestamp would otherwise be rejected and rolled back.
+    """
+    if isinstance(started_at, int):
+        return started_at >= int(restart_timestamp)
+    return started_at > restart_timestamp
+
+
 def health_check(version: str, url: str = DEFAULT_HEALTH_URL,
-                 timeout: int = 60, interval: int = 2) -> bool:
-    """Poll /api/version until it reports the expected version."""
+                 timeout: int = 60, interval: int = 2,
+                 restart_timestamp: float = 0,
+                 previous_pid: int = 0) -> bool:
+    """Poll /api/version until it reports the expected version AND process restarted.
+
+    Bug 4 fix: the app caches VERSION at start-up, so a version match already
+    implies a new process; started_at (sub-second float, or int from older
+    builds) must additionally be >= restart_timestamp. If the API lacks
+    started_at (old code), restart is verified by the PID differing from
+    previous_pid when that is known.
+    """
     deadline = time.time() + timeout
     while time.time() < deadline:
-        try:
-            request = urllib.request.Request(
-                url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                if response.status != 200:
-                    time.sleep(interval)
-                    continue
-                data = json.loads(response.read(64 * 1024))
+        data = _fetch_version_info(url)
+        if data is not None:
+            pid = data.get("pid")
+            started_at = data.get("started_at")
+
             if data.get("service") != "relay-manager":
                 logger.warning("Health check: wrong service %r", data.get("service"))
-            elif same_version(data.get("version"), version):
-                logger.info("Health check passed: %s", version)
-                return True
-            else:
+            elif not _valid_pid(pid):
+                logger.warning("Health check: invalid pid %r", pid)
+            elif not same_version(data.get("version"), version):
                 logger.warning("Health check: version %r != %r",
                                data.get("version"), version)
-        except Exception as exc:
-            logger.debug("Health check attempt failed: %s", exc)
+            elif started_at is None:
+                if previous_pid and pid == previous_pid:
+                    logger.warning("Health check: missing started_at and pid %d "
+                                   "unchanged - process not restarted yet", pid)
+                else:
+                    logger.warning("Health check: missing started_at (old code?), "
+                                   "accepting version match (pid=%d)", pid)
+                    return True
+            elif not isinstance(started_at, (int, float)) or isinstance(started_at, bool):
+                logger.warning("Health check: invalid started_at %r", started_at)
+            elif restart_timestamp > 0 and not _started_after(started_at, restart_timestamp):
+                logger.warning("Health check: process not restarted "
+                               "(started_at=%s < restart=%s)",
+                               started_at, restart_timestamp)
+            else:
+                logger.info("Health check passed: %s (started_at=%s)", version, started_at)
+                return True
         time.sleep(interval)
     return False
 
@@ -745,12 +995,115 @@ def _rollback(app_dir: Path, archive: Path, manifest: dict,
 # Main entrypoint
 # ---------------------------------------------------------------------------
 
+def recover_transaction(shared_dir, app_dir=None, restart_command: str = "",
+                        health_url: str = "",
+                        health_check_fn: Callable | None = None,
+                        restart_fn: Callable | None = None,
+                        progress: Callable | None = None,
+                        _restart_timestamp: int = 0) -> UpdateResult | None:
+    """Finish or undo an update interrupted by a crash/reboot.
+
+    Called by the daemon at start-up, before any queued request. Returns None
+    when there is no journal. The restart command comes from the caller (the
+    daemon's fixed constant), never from the journal file. Unknown/corrupt
+    journals and failed rollbacks are left in place (fail closed): new
+    updates stay blocked until an operator inspects the server.
+    """
+    shared_dir = Path(shared_dir)
+    journal = read_transaction(shared_dir)
+    if journal is None:
+        return None
+
+    app_dir = Path(app_dir) if app_dir else DEFAULT_APP_DIR
+    health_url = health_url or DEFAULT_HEALTH_URL
+    restart_fn = restart_fn or _run_restart
+    progress = progress or (lambda stage, message: None)
+    health_check_fn = health_check_fn or (
+        lambda version: health_check(version, url=health_url, restart_timestamp=_restart_timestamp))
+
+    def report(stage: str, message: str):
+        logger.info("[recovery/%s] %s", stage, message)
+        try:
+            progress(stage, message)
+        except Exception:
+            pass
+
+    phase = str(journal.get("phase") or "unknown")
+    old_version = str(journal.get("old_version") or "")
+    new_version = str(journal.get("new_version") or "")
+    backup_path = str(journal.get("backup_path") or "")
+    manifest = journal.get("manifest")
+    if not isinstance(manifest, dict):
+        manifest = None
+
+    def result(ok, message, rollback_ok=None, rollback_message=""):
+        return UpdateResult(
+            ok=ok, message=message, stage="recovery:%s" % phase,
+            old_version=old_version, new_version=new_version,
+            backup_path=backup_path, rollback_ok=rollback_ok,
+            rollback_message=rollback_message)
+
+    if phase == PHASE_ROLLBACK_FAILED:
+        msg = str(journal.get("rollback_message") or "")
+        return result(False, "Rollback trước đó thất bại - cần xử lý thủ công; "
+                      "cập nhật mới bị chặn.", rollback_ok=False,
+                      rollback_message=msg)
+    if phase not in _MUTATING_PHASES:
+        return result(False, "Transaction journal không hợp lệ (phase=%s%s) - "
+                      "cần kiểm tra thủ công." % (
+                          phase, ", %s" % journal["error"]
+                          if journal.get("error") else ""))
+    if not restart_command:
+        return result(False, "Thiếu lệnh restart - không thể recovery.")
+
+    lock_fd = acquire_deploy_lock(str(shared_dir))
+    try:
+        # All release files were written: keep the update if it is healthy.
+        if phase in _DEPLOYED_PHASES and new_version:
+            report("health", "Kiểm tra bản %s sau sự cố..." % new_version)
+            if health_check_fn(new_version):
+                _journal_clear(shared_dir)
+                return result(True, "Bản %s đang chạy healthy - xác nhận cập "
+                              "nhật sau sự cố." % new_version)
+
+        problem = ""
+        if manifest is None:
+            problem = "journal thiếu manifest backup"
+        elif not backup_path or not Path(backup_path).is_file():
+            problem = "không tìm thấy backup %s" % (backup_path or "(trống)")
+        elif manifest.get("app_dir") and Path(manifest["app_dir"]) != app_dir:
+            problem = "backup thuộc thư mục khác (%s)" % manifest["app_dir"]
+        if problem:
+            _journal_write(shared_dir, PHASE_ROLLBACK_FAILED, strict=False,
+                           rollback_message=problem)
+            return result(False, "Không thể tự rollback: %s." % problem,
+                          rollback_ok=False, rollback_message=problem)
+
+        report("rollback", "Cập nhật %s bị gián đoạn ở phase %s - đang rollback..."
+               % (new_version, phase))
+        _journal_write(shared_dir, "rollback", strict=False)
+        rollback_ok, rollback_message = _rollback(
+            app_dir, Path(backup_path), manifest, restart_fn, restart_command,
+            health_check_fn, report)
+        if rollback_ok:
+            _journal_clear(shared_dir)
+        else:
+            _journal_write(shared_dir, PHASE_ROLLBACK_FAILED, strict=False,
+                           rollback_message=rollback_message)
+        return result(False, "Cập nhật lên %s bị gián đoạn (phase=%s)."
+                      % (new_version, phase), rollback_ok=rollback_ok,
+                      rollback_message=rollback_message)
+    finally:
+        release_deploy_lock(lock_fd)
+
+
 def execute_update(request: UpdateRequest, config_dir: str, shared_dir: str,
                    app_dir=None, backup_root=None, health_url: str = "",
                    health_check_fn: Callable | None = None,
                    restart_fn: Callable | None = None,
                    download_fn: Callable | None = None,
-                   progress: Callable | None = None) -> UpdateResult:
+                   progress: Callable | None = None,
+                   _restart_timestamp: int = 0) -> UpdateResult:
     """Run a full transactional update. Never raises for expected failures."""
     app_dir = Path(app_dir) if app_dir else DEFAULT_APP_DIR
     shared_dir = Path(shared_dir)
@@ -760,8 +1113,18 @@ def execute_update(request: UpdateRequest, config_dir: str, shared_dir: str,
     download_fn = download_fn or (
         lambda url, auth, dest: download_tarball(url, auth, dest))
     progress = progress or (lambda stage, message: None)
-    health_check_fn = health_check_fn or (
-        lambda version: health_check(version, url=health_url))
+    # _restart_timestamp is kept only for call compatibility; the real restart
+    # time is measured right before restart_fn runs.
+    custom_health_check = health_check_fn
+
+    def health_check_fn(version: str, restart_timestamp: float = 0,
+                        previous_pid: int = 0) -> bool:
+        # Custom callbacks (tests) keep the legacy one-argument signature.
+        if custom_health_check is not None:
+            return custom_health_check(version)
+        return health_check(version, url=health_url,
+                            restart_timestamp=restart_timestamp,
+                            previous_pid=previous_pid)
 
     def report(stage: str, message: str):
         logger.info("[%s] %s", stage, message)
@@ -783,6 +1146,11 @@ def execute_update(request: UpdateRequest, config_dir: str, shared_dir: str,
 
         # ---- pre-flight (refuse before touching production) ----
         report("preflight", "Kiểm tra điều kiện cập nhật...")
+        pending = read_transaction(shared_dir)
+        if pending is not None:
+            raise DeploymentError(
+                "Còn transaction cập nhật dở dang (phase=%s) - cần recovery trước"
+                % pending.get("phase"))
         if request.mode != "release":
             raise DeploymentError("Chỉ chấp nhận GitHub Release (mode=%s)" % request.mode)
         if not new_version or not _VERSION_RE.match(new_version):
@@ -873,20 +1241,37 @@ def execute_update(request: UpdateRequest, config_dir: str, shared_dir: str,
 
             # ---- deploy (from here on, failures trigger rollback) ----
             stage = "deploy"
+            # Journal BEFORE touching production; refuse if it cannot be written.
+            _journal_write(
+                shared_dir, "deploy", strict=True,
+                started_at=_now(),
+                old_version=old_version,
+                new_version=verified_version,
+                backup_path=str(backup_archive),
+                manifest=manifest,
+            )
             report(stage, "Đang cập nhật file (không chạm data/config/venv)...")
             mutated = True
             deploy_package_files(package_root, files, app_dir)
 
             stage = "restart"
+            _journal_write(shared_dir, "restart", strict=False)
             report(stage, "Đang restart relay-manager.service...")
+            previous_pid = _current_pid(health_url) if custom_health_check is None else 0
+            restart_timestamp = time.time()
             restart_fn(request.restart_command)
 
             stage = "health"
+            _journal_write(shared_dir, "health", strict=False)
             report(stage, "Đang health check bản mới %s..." % verified_version)
-            if not health_check_fn(verified_version):
+            # Verify the process actually restarted (started_at / PID change)
+            if not health_check_fn(verified_version,
+                                   restart_timestamp=restart_timestamp,
+                                   previous_pid=previous_pid):
                 raise DeploymentError(
                     "Health check bản mới %s thất bại" % verified_version)
 
+            _journal_clear(shared_dir)
             report("done", "Cập nhật thành công lên %s." % verified_version)
             return UpdateResult(
                 ok=True,
@@ -907,10 +1292,17 @@ def execute_update(request: UpdateRequest, config_dir: str, shared_dir: str,
             # Rolling back: removes new files (shutil.rmtree/unlink for created),
             # restores old files from backup_path (tarfile.open),
             # protected_paths = {'data', 'config', 'logs', 'venv', 'backups'}
+            _journal_write(shared_dir, "rollback", strict=False)
             rollback_ok, rollback_message = _rollback(
                 app_dir, backup_archive, manifest or {},
                 restart_fn, request.restart_command or "",
                 health_check_fn, report)
+            if rollback_ok:
+                _journal_clear(shared_dir)
+            else:
+                # Keep the journal: further updates stay blocked until fixed.
+                _journal_write(shared_dir, PHASE_ROLLBACK_FAILED, strict=False,
+                               rollback_message=rollback_message)
             return UpdateResult(
                 ok=False,
                 message=message,
