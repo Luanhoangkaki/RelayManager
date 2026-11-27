@@ -59,8 +59,8 @@
             <td>
               <div class="active-vps-stack">
               {% set ns=namespace(n=0) %}
-              {% for a in p.allocations %}{% for s in a.active %}{% if ns.n < 2 %}
-                <div class="active-vps-mini"><div><b>{{s.name}}</b><small>{{s.current_ip or '-'}}</small></div><span>{{'%.0f'|format((s.traffic_month_bytes or 0)/1073741824)}} GB</span></div>{% set ns.n=ns.n+1 %}
+              {% for a in p.allocations %}{% for s in a.active %}{% if ns.n < 2 %}{% set active_ip=s.current_ipv6 if p.dns_family=='AAAA' else s.current_ip %}
+                <div class="active-vps-mini"><div><b>{{s.name}}</b><small class="active-ip" title="{{active_ip or '-'}}">{{active_ip or '-'}}</small></div><span>{{'%.0f'|format((s.traffic_month_bytes or 0)/1073741824)}} GB</span></div>{% set ns.n=ns.n+1 %}
               {% endif %}{% endfor %}{% endfor %}
               {% if ns.n==0 %}<span class="muted-text">Chưa có VPS Active</span>{% endif %}
               </div>
