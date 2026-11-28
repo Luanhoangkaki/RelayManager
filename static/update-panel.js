@@ -420,13 +420,19 @@
       var element = serviceElements[index];
       if (!serviceData || !element) return;
 
+      // Derive the display state from the raw systemd status so the label and
+      // the badge colour never depend on backend-localised text.
+      var raw = String(serviceData.status || 'unknown').toLowerCase();
+      var stateClass = raw === 'active' ? 'ok' : ((raw === 'inactive' || raw === 'failed') ? 'off' : 'unknown');
+      var label = stateClass === 'ok' ? 'Running' : (stateClass === 'off' ? 'Stopped' : 'N/A');
+
       // Remove all status classes
-      element.className = 'upd-service upd-service-' + serviceData.status_class;
+      element.className = 'upd-service upd-service-' + stateClass;
 
       // Update badge text
       var badge = element.querySelector('.upd-service-badge');
       if (badge) {
-        badge.textContent = serviceData.status_text;
+        badge.textContent = label;
       }
     });
   };
@@ -697,6 +703,8 @@
     if (updateNotice) updateNotice.hidden = !state.update_available;
     var availablePill = document.querySelector('.upd-state-pill-available');
     if (availablePill) availablePill.hidden = !state.update_available;
+    var latestCard = document.querySelector('[data-upd-version-card="latest"]');
+    if (latestCard) latestCard.classList.toggle('is-highlight', !!state.update_available);
     var bannerState = document.querySelector('.upd-banner-state');
     if (bannerState && !state.update_available && state.ok !== false) {
       bannerState.textContent = '✓ Đã là bản mới nhất';

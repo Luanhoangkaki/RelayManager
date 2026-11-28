@@ -96,7 +96,7 @@
       <div class="upd-version-value">{{ current_version or state.current_version or '—' }}</div>
       {% if state.installed_commit %}<p class="upd-version-meta">Commit <code>{{ state.installed_commit[:12] }}</code></p>{% else %}<p class="upd-version-meta">Phiên bản đang chạy trên Panel</p>{% endif %}
     </article>
-    <article class="upd-version-card {% if state.update_available %}upd-version-card-highlight{% endif %}">
+    <article class="upd-version-card {% if state.update_available %}is-highlight{% endif %}" data-upd-version-card="latest">
       <div class="upd-version-card-head">
         <div class="upd-version-icon"><svg class="upd-icon" aria-hidden="true"><use href="#upd-icon-download"></use></svg></div>
         <div class="upd-version-body">
@@ -137,7 +137,7 @@
         <div class="upd-service upd-service-unknown" data-service-key="{{ loop.index0 }}">
           <div class="upd-service-dot"><svg class="upd-icon" aria-hidden="true"><use href="#upd-icon-server"></use></svg></div>
           <div class="upd-service-name"><strong>{{ service_name }}</strong> <small>{{ service_desc }}</small></div>
-          <span class="upd-service-badge">Chưa kiểm tra</span>
+          <span class="upd-service-badge">N/A</span>
         </div>
         {% endfor %}
       </div>

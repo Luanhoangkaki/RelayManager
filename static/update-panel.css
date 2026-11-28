@@ -150,8 +150,9 @@
 .upd-version-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
 .upd-version-card {
   display: flex;
-  align-items: flex-start;
-  gap: 28px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
   min-height: 170px;
   padding: 22px 32px;
   border: 1px solid var(--upd-line);
@@ -159,13 +160,14 @@
   background: var(--upd-surface);
   box-shadow: var(--upd-shadow);
 }
+.upd-version-card-head { display: flex; align-items: flex-start; gap: 28px; min-width: 0; }
 .upd-version-card.is-highlight { background: #f0f6ff; border-color: #a8c8f4; }
 .upd-version-icon { flex: 0 0 auto; width: 82px; height: 82px; margin-top: 2px; display: grid; place-items: center; border-radius: 16px; color: var(--upd-blue); background: var(--upd-blue-soft); }
 .upd-version-card.is-highlight .upd-version-icon { background: #dceafc; }
 .upd-version-icon .upd-icon { width: 44px; height: 44px; }
 .upd-version-body { min-width: 0; flex: 1 1 auto; }
 .upd-version-kicker { margin: 0; color: var(--upd-blue); font-size: 16px; line-height: 1.3; font-weight: 800; text-transform: uppercase; }
-.upd-version-value { margin-top: 0; color: var(--upd-ink); font-size: 34px; line-height: 1.15; font-weight: 800; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.upd-version-value { margin-top: 0; color: var(--upd-ink); font-size: 34px; line-height: 1.15; font-weight: 800; letter-spacing: -.01em; white-space: nowrap; overflow-wrap: normal; word-break: keep-all; font-variant-numeric: tabular-nums; }
 .upd-version-commit, .upd-version-meta { margin: 6px 0 0; color: #1f2937; font-size: 16px; overflow-wrap: anywhere; }
 .upd-version-commit code, .upd-version-meta code { padding: 2px 6px; border-radius: 5px; background: rgba(0, 0, 0, .05); font-size: 14px; }
 .upd-version-health { display: inline-flex; align-items: center; gap: 8px; margin: 12px 0 0; font-size: 17px; font-weight: 700; }
@@ -234,11 +236,13 @@
 .upd-service-copy strong { font-weight: 700; font-size: inherit; color: inherit; }
 .upd-service-copy span, .upd-service-name small { color: var(--upd-text); font-size: 13.5px; }
 .upd-service-badge, .upd-service-status { flex: 0 0 auto; padding: 4px 12px; border: 1px solid transparent; border-radius: 8px; font-size: 14px; font-weight: 600; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.upd-service-badge { min-width: 96px; justify-content: center; }
 .upd-service-status i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
 .upd-service-ok .upd-service-dot, .upd-service-status-ok { color: var(--upd-green); }
-.upd-service-ok .upd-service-badge, .upd-service-status-ok { color: #15803d; background: #e3f5e9; }
+.upd-service-ok .upd-service-badge, .upd-service-status-ok { color: #15803D; background: #DCFCE7; border-color: #86EFAC; }
 .upd-service-off .upd-service-dot, .upd-service-unknown .upd-service-dot, .upd-service-status-off, .upd-service-status-unknown { color: #9aa3af; }
-.upd-service-off .upd-service-badge, .upd-service-unknown .upd-service-badge, .upd-service-status-off, .upd-service-status-unknown { color: var(--upd-text); background: #f3f5f8; border-color: #e1e5ea; }
+.upd-service-off .upd-service-badge { color: #B91C1C; background: #FEE2E2; border-color: #FCA5A5; }
+.upd-service-unknown .upd-service-badge, .upd-service-status-off, .upd-service-status-unknown { color: #475569; background: #F1F5F9; border-color: #E2E8F0; }
 .upd-service-error .upd-service-dot, .upd-service-status-error { color: var(--upd-red); }
 .upd-service-error .upd-service-badge, .upd-service-status-error { color: #b42318; background: #fdecea; }
 .upd-service-note { margin: 10px 10px 4px; padding: 0; color: var(--upd-muted); font-size: 13px; display: flex; align-items: center; gap: 6px; }
@@ -469,8 +473,9 @@ body.dark .upd-commit-feat .upd-commit-icon, body.dark .upd-commit-feat .upd-com
 body.dark .upd-commit-fix .upd-commit-icon, body.dark .upd-commit-fix .upd-commit-tag { color: #ffb062; background: #33230f; }
 body.dark .upd-commit-perf .upd-commit-icon, body.dark .upd-commit-perf .upd-commit-tag { color: #8fc2ff; background: #15304f; }
 body.dark .upd-commit-other .upd-commit-icon, body.dark .upd-commit-other .upd-commit-tag { color: #b3c2d3; background: #1b2738; }
-body.dark .upd-service-ok .upd-service-badge { color: #5fd08b; background: #12301f; }
-body.dark .upd-service-off .upd-service-badge, body.dark .upd-service-unknown .upd-service-badge, body.dark .upd-status { color: #c3cfdc; background: #1b2738; border-color: #2a3a50; }
+body.dark .upd-service-ok .upd-service-badge { color: #86efac; background: #12301f; border-color: #1f5a3a; }
+body.dark .upd-service-off .upd-service-badge { color: #fca5a5; background: #331a1a; border-color: #6b2b2b; }
+body.dark .upd-service-unknown .upd-service-badge, body.dark .upd-status { color: #c3cfdc; background: #1b2738; border-color: #2a3a50; }
 body.dark .upd-notes-raw, body.dark .upd-history-message { color: #cbd6e3; background: #0f1927; border-color: #2a3a50; }
 body.dark .upd-collapsible-lead { color: #dbe5f0; }
 body.dark .upd-form-group input[type="text"], body.dark .upd-form-group input[type="password"], body.dark .upd-form-group input[type="number"], body.dark .upd-form-group select { color: #eaf0f7; background: #0f1927; border-color: #304158; }
@@ -634,4 +639,14 @@ body.dark .upd-history-rollback-info {
 }
 body.dark .upd-progress-bar {
   background: linear-gradient(90deg, #5a9fef 0%, #7eb8ff 100%);
+}
+
+/* ---------- Version card layout: stacked card, inline head, one-line version ---------- */
+@media (max-width: 1440px) {
+  .upd-version-card { gap: 10px; }
+  .upd-version-card-head { gap: 22px; }
+}
+@media (max-width: 640px) {
+  .upd-version-card { gap: 8px; }
+  .upd-version-card-head { gap: 16px; }
 }
