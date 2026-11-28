@@ -495,3 +495,15 @@ body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini .ip-copy.is-erro
 .dns-ui-page .dns-pool-compact-table th:nth-child(9){width:76px}
 .dns-ui-page .dns-pool-compact-table th:nth-child(10){width:62px}
 .dns-ui-page .dns-pool-compact-table th:nth-child(11){width:142px}
+
+/* v8.9.9.80 — Group / Local: mỗi Local một badge trắng xếp dọc, mã chỉ hiển thị một lần */
+.dns-ui-page .dns-pool-compact-table th:nth-child(4),
+.dns-ui-page .dns-pool-compact-table tbody .pool-row>td:nth-child(4){padding-left:2px;padding-right:2px}
+.dns-ui-page .dns-pool-compact-table .group-name{display:flex;align-items:flex-start;gap:4px;min-width:0;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere}
+.dns-ui-page .dns-pool-compact-table .group-name .cell-icon{flex:0 0 auto;margin-top:2px}
+.dns-ui-page .dns-pool-compact-table .group-locals{display:flex;flex-direction:column;align-items:flex-start;gap:4px;margin-top:3px;min-width:0}
+.dns-ui-page .dns-pool-compact-table .group-locals .local-code{display:inline-flex;align-items:center;justify-content:center;min-width:36px;min-height:20px;padding:0 8px;margin:0;border:1px solid #cfe2fb;border-radius:999px;background:#fff;font-size:10px;font-weight:800;line-height:1;letter-spacing:.02em;white-space:nowrap}
+.dns-ui-page .dns-pool-compact-table .group-locals.v4 .local-code{color:#1769d2;border-color:#cfe2fb}
+.dns-ui-page .dns-pool-compact-table .group-locals.v6 .local-code{color:#8a3bd8;border-color:#e2d2fa}
+body.dark .dns-ui-page .dns-pool-compact-table .group-locals.v4 .local-code{background:#142942;border-color:#365777;color:#9bc4ff}
+body.dark .dns-ui-page .dns-pool-compact-table .group-locals.v6 .local-code{background:#221a3a;border-color:#463365;color:#c9a6ff}
