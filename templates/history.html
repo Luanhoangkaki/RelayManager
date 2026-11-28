@@ -1,1 +1,79 @@
-{% extends "base.html" %}{% block page_title %}Lịch sử hoạt động{% endblock %}{% block content %}<section class="panel page-panel"><div class="panel-heading"><h2>Lịch sử hoạt động</h2></div><div class="table-wrap"><table class="vps-table"><thead><tr><th>Thời gian</th><th>Loại</th><th>Mức</th><th>Nội dung</th></tr></thead><tbody>{% for a in logs %}<tr><td>{{a.created_at}}</td><td>{{a.event_type}}</td><td><span class="badge {% if a.level=='ERROR' %}offline{% else %}online{% endif %}">{{a.level}}</span></td><td>{{a.message}}</td></tr>{% endfor %}</tbody></table></div></section>{% endblock %}
+{% extends "base.html" %}
+{% block page_title %}Lịch sử hoạt động{% endblock %}
+{% block content %}
+<section class="panel page-panel history-ui">
+  <div class="history-head">
+    <div class="history-head-copy">
+      <h2>Lịch sử hoạt động</h2>
+      <p>Thông báo hệ thống và nhật ký thao tác được tổng hợp tại một trang.</p>
+    </div>
+    <nav class="history-tabs" aria-label="Lọc lịch sử">
+      <a class="history-tab {% if tab=='all' %}active{% endif %}" href="/history?tab=all">Tất cả</a>
+      <a class="history-tab {% if tab=='notifications' %}active{% endif %}" href="/history?tab=notifications">Thông báo{% if unread_notifications|default(0) %}<em class="history-tab-badge">{{unread_notifications}}</em>{% endif %}</a>
+      <a class="history-tab {% if tab=='activity' %}active{% endif %}" href="/history?tab=activity">Hoạt động</a>
+    </nav>
+  </div>
+
+  {% if tab in ('all','notifications') %}
+  <section class="history-block">
+    <div class="history-block-head">
+      <h3>Thông báo</h3>
+      <span class="history-count">{{notes|length}} mục</span>
+    </div>
+    <div class="history-note-list">
+      {% for n in notes %}
+      <article class="history-note lv-{{ n.level|default('info') }}{% if not n.is_read %} unread{% endif %}">
+        <span class="history-note-icon" aria-hidden="true">
+          {% if n.level=='error' %}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 8v5M12 16h.01"/><path d="M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+          {% elif n.level=='warning' %}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4M12 16h.01"/></svg>
+          {% elif n.level=='success' %}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="m8.5 12 2.5 2.5 4.5-5"/></svg>
+          {% else %}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 11v5M12 8h.01"/></svg>
+          {% endif %}
+        </span>
+        <div class="history-note-body">
+          <div class="history-note-title">
+            <b>{{n.title}}</b>
+            {% if not n.is_read %}<span class="history-unread-dot">Chưa đọc</span>{% endif %}
+          </div>
+          <p>{{n.message}}</p>
+          <small>{{n.created_at}}</small>
+        </div>
+      </article>
+      {% else %}
+      <div class="history-empty">Chưa có thông báo.</div>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
+  {% if tab in ('all','activity') %}
+  <section class="history-block">
+    <div class="history-block-head">
+      <h3>Hoạt động</h3>
+      <span class="history-count">{{logs|length}} mục</span>
+    </div>
+    <div class="history-table-wrap">
+      <table class="history-table">
+        <thead><tr><th>Thời gian</th><th>Loại</th><th>Mức</th><th>Nội dung</th></tr></thead>
+        <tbody>
+          {% for a in logs %}
+          <tr>
+            <td class="history-time">{{a.created_at}}</td>
+            <td><span class="history-type">{{a.event_type}}</span></td>
+            <td><span class="history-level lv-{{ (a.level or 'INFO')|lower }}">{{a.level}}</span></td>
+            <td class="history-message">{{a.message}}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="4" class="history-empty">Chưa có hoạt động nào.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+</section>
+{% endblock %}

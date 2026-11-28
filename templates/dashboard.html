@@ -87,7 +87,7 @@
             </td>
             <td class="num blue-text">{{p.standby_total}}</td>
             <td class="num orange-text">{{p.unavailable_total}}</td>
-            <td><a class="dashboard-action" href="/dns-pools?pool={{p.id}}" title="Thao tác"><svg class="dns-inline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.2 1.9 2.2.3.6 2.1 2 .9-.4 2.2 1.4 1.7-1.4 1.7.4 2.2-2 .9-.6 2.1-2.2.3L12 21l-1.2-1.9-2.2-.3-.6-2.1-2-.9.4-2.2L5 12l1.4-1.7L6 8.8l2-.9.6-2.1 2.2-.3L12 3Z"/><circle cx="12" cy="12" r="2.7"/></svg>Thao tác</a></td>
+            <td><a class="dashboard-action" href="/dns-pools?pool={{p.id}}" title="Thao tác"><svg class="dns-inline-icon dns-gear-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>Thao tác</a></td>
           </tr>
         {% else %}<tr><td colspan="9"><div class="ui-empty">Chưa có DNS Pool.</div></td></tr>{% endfor %}
         </tbody>

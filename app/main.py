@@ -6608,18 +6608,25 @@ def remote_install_log_detail(log_id):
 @login_required
 def history_page():
     conn=db()
+    tab=request.args.get("tab", "all")
+    if tab not in {"all", "notifications", "activity"}:
+        tab="all"
     logs=conn.execute("SELECT * FROM activity_logs ORDER BY id DESC LIMIT 500").fetchall()
+    unread=conn.execute("SELECT COUNT(*) FROM notifications WHERE is_read=0").fetchone()[0]
+    if tab == "notifications":
+        # Same behaviour as the legacy /notifications page: opening it marks all read.
+        conn.execute("UPDATE notifications SET is_read=1 WHERE is_read=0")
+        conn.commit()
+        unread=0
+    notes=conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 200").fetchall()
     conn.close()
-    return render_template("history.html", logs=logs)
+    return render_template("history.html", logs=logs, notes=notes, tab=tab, unread_notifications=unread)
 
 @app.get("/notifications")
 @login_required
 def notifications_page():
-    conn=db()
-    notes=conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 200").fetchall()
-    conn.execute("UPDATE notifications SET is_read=1")
-    conn.commit(); conn.close()
-    return render_template("notifications.html", notes=notes)
+    # Legacy URL: preserve notification behavior while opening the merged tab.
+    return redirect(url_for("history_page", tab="notifications"))
 
 @app.get("/system-logs")
 @login_required
