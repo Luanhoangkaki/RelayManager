@@ -19,6 +19,11 @@ import shutil
 import re
 from datetime import datetime, timezone, timedelta
 
+try:
+    from app.system_resources import snapshot as web_panel_resource_snapshot
+except ImportError:
+    from system_resources import snapshot as web_panel_resource_snapshot
+
 APP_DIR = "/opt/relay-manager"
 CONFIG_DIR = os.path.join(APP_DIR, "config")
 DB_PATH = os.path.join(APP_DIR, "data", "relay.db")
@@ -3792,14 +3797,20 @@ def dashboard():
         if matches: selected_family=matches[0]["dns_family"]
     local_servers=[x for x in servers if (str(x.get("local_code") or "").strip().upper() or "CHUA-XAC-DINH")==selected_local and str(x.get("dns_family_display") or "NONE").upper()==selected_family]
     conn.close()
-    total=len(servers); stats=system_stats()
+    total=len(servers); stats=system_stats(); web_panel_resources=web_panel_resource_snapshot()
     return render_template("dashboard.html", total=total, online=sum(1 for s in servers if s["status"]=="ONLINE"),
         offline=counts["OFFLINE"], new_count=sum(1 for s in servers if s["status"]=="NEW"),
         blocked_count=counts["BLOCKED"], dns_active=sum(1 for s in servers if int(s["id"]) in pool_active_ids or str(s["cloudflare_record_id"] or "").strip() or str(s["cloudflare_record_id_v6"] or "").strip()),
         servers=servers,recent=recent,unread_notifications=unread_notifications,stats=stats,
         dns_deleted=counts["BLOCKED"],dns_uncreated=max(0,total-counts["ACTIVE"]),
         resource_counts=counts,locals_overview=locals_overview,locals_v4=locals_v4,locals_v6=locals_v6,locals_none=locals_none,
-        selected_local=selected_local,selected_family=selected_family,local_servers=local_servers,pools=pools)
+        selected_local=selected_local,selected_family=selected_family,local_servers=local_servers,pools=pools,web_panel_resources=web_panel_resources)
+
+
+@app.get("/api/dashboard/web-panel-resources")
+@login_required
+def dashboard_web_panel_resources():
+    return jsonify(web_panel_resource_snapshot())
 
 
 def create_server_record(name, group_name="Default", ssh_host="", ssh_user="root",
@@ -5475,11 +5486,32 @@ def _dns_pool_stats(conn,pool):
             elif sid not in active_ids:
                 standby.append(r)
         allocations.append({"local_code":lc,"slots":slots,"total":total,"online":online,
-                            "active_count":len(active),"standby_count":len(standby),
+                            "active_count":len(active),"active_ids":[int(r["id"]) for r in active],
+                            "standby_count":len(standby),
+                            "standby_ids":[int(r["id"]) for r in standby],
+                            "unavailable_ids":[int(r["id"]) for r in unavailable],
                             "quota_exhausted_count":len(quota_exhausted),"offline_count":len(offline),
                             "blocked_count":len(blocked),"unavailable_count":len(unavailable),
                             "active":active,"standby":standby[:5]})
     return allocations
+
+def _dns_pool_overview(pools):
+    """Aggregate pool stats for the DNS Pool page.
+
+    A VPS that is not assigned may be eligible standby for several pools, so the
+    page-level totals must count unique server IDs. Per-pool counts stay local to
+    each pool row and are intentionally unchanged.
+    """
+    def unique_ids(field):
+        return len({sid for p in pools for a in (p.get("allocations") or []) for sid in (a.get(field) or [])})
+    return {
+        "total_pools": len(pools),
+        "enabled_pools": sum(1 for p in pools if int(p.get("enabled") or 0)),
+        "rotation_pools": sum(1 for p in pools if int(p.get("rotation_enabled") or 0)),
+        "active_total": unique_ids("active_ids"),
+        "standby_total": unique_ids("standby_ids"),
+        "error_total": unique_ids("unavailable_ids"),
+    }
 
 @app.route("/dns-pools",methods=["GET","POST"])
 @login_required
@@ -5548,10 +5580,7 @@ def dns_pools_page():
         p['slot_total']=sum(x['slots'] for x in p['allocations'])
     selected_id=request.args.get('pool',type=int)
     selected=next((p for p in pools if p['id']==selected_id),None) if selected_id else None
-    overview={'total_pools':len(pools),'enabled_pools':sum(1 for p in pools if int(p.get('enabled') or 0)),
-              'rotation_pools':sum(1 for p in pools if int(p.get('rotation_enabled') or 0)),
-              'active_total':sum(int(p.get('active_total') or 0) for p in pools),
-              'standby_total':sum(int(p.get('standby_total') or 0) for p in pools)}
+    overview=_dns_pool_overview(pools)
     overview['enabled_percent']=round((overview['enabled_pools']*100/overview['total_pools']) if overview['total_pools'] else 0)
     conn.close()
     return render_template('dns_pools.html',pools=pools,selected=selected,groups=groups,group_locals=group_locals,overview=overview,cf_domains=cf_domains)

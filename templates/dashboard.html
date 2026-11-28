@@ -16,6 +16,20 @@
     <a class="ops-kpi" href="/servers?filter=blocked" style="text-decoration:none;color:inherit;cursor:pointer"><span class="kpi-icon red"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6zM12 8v5m0 3h.01"/></svg></span><div><small>Blocked / Lỗi</small><b>{{resource_counts.BLOCKED}}</b><em>Không cấp vào DNS</em></div></a>
   </div>
 
+  <section class="ui-panel web-panel-resources" id="webPanelResources" data-resource-poll="2">
+    {% macro resource_bytes(value) -%}{% if value is none %}N/A{% elif value >= 1099511627776 %}{{'%.1f'|format(value/1099511627776)}} TB{% elif value >= 1073741824 %}{{'%.1f'|format(value/1073741824)}} GB{% elif value >= 1048576 %}{{'%.0f'|format(value/1048576)}} MB{% else %}{{'%.0f'|format(value/1024)}} KB{% endif %}{%- endmacro %}
+    <div class="web-resource-head"><div><h3><svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/></svg>Tài nguyên VPS Web Panel</h3><span>Giám sát tài nguyên máy chủ đang chạy Panel, Monitor, Worker và Update Daemon.</span></div><div class="web-resource-state"><span class="resource-online">● Online</span><i></i><span>◷ Uptime: <b data-resource="uptime">N/A</b></span></div></div>
+    <div class="web-resource-grid">
+    {% set wr=web_panel_resources|default({},true) %}{% set ws=wr.get('services',{}) %}
+      <div class="web-metric cpu"><div class="web-metric-icon">▣</div><div><b>CPU</b><strong data-resource="cpu_pct">{{'%.1f%%'|format(wr.get('cpu_pct')) if wr.get('cpu_pct') is not none else 'N/A'}}</strong><small data-resource="cpu_count">{{wr.get('cpu_count') or 'N/A'}} vCPU</small></div><meter data-meter="cpu" min="0" max="100" value="{{wr.cpu_pct or 0}}"></meter></div>
+      <div class="web-metric ram"><div class="web-metric-icon">▥</div><div><b>RAM</b><strong data-resource="ram_pct">{{'%.0f%%'|format(wr.get('ram_used')*100/wr.get('ram_total')) if wr.get('ram_used') is not none and wr.get('ram_total') else 'N/A'}}</strong><small data-resource="ram_bytes">{{resource_bytes(wr.get('ram_used'))}} / {{resource_bytes(wr.get('ram_total'))}}</small></div><meter data-meter="ram" min="0" max="100" value="{{(wr.ram_used*100/wr.ram_total) if wr.ram_used is not none and wr.ram_total else 0}}"></meter></div>
+      <div class="web-metric disk"><div class="web-metric-icon">▰</div><div><b>Ổ cứng</b><strong data-resource="disk_pct">{{'%.0f%%'|format(wr.get('disk_used')*100/wr.get('disk_total')) if wr.get('disk_used') is not none and wr.get('disk_total') else 'N/A'}}</strong><small data-resource="disk_bytes">{{resource_bytes(wr.get('disk_used'))}} / {{resource_bytes(wr.get('disk_total'))}}</small></div><meter data-meter="disk" min="0" max="100" value="{{(wr.disk_used*100/wr.disk_total) if wr.disk_used is not none and wr.disk_total else 0}}"></meter></div>
+      <div class="web-metric swap"><div class="web-metric-icon">▱</div><div><b>Swap</b><strong data-resource="swap_pct">{{'%.0f%%'|format(wr.get('swap_used')*100/wr.get('swap_total')) if wr.get('swap_used') is not none and wr.get('swap_total') else 'N/A'}}</strong><small data-resource="swap_bytes">{{resource_bytes(wr.get('swap_used'))}} / {{resource_bytes(wr.get('swap_total'))}}</small></div><meter data-meter="swap" min="0" max="100" value="{{(wr.swap_used*100/wr.swap_total) if wr.swap_used is not none and wr.swap_total else 0}}"></meter></div>
+      <div class="web-network"><div><b>↓ Download</b><strong data-resource="download">N/A</strong></div><div><b>↑ Upload</b><strong data-resource="upload">N/A</strong></div></div>
+      <div class="web-services"><h4>Tài nguyên dịch vụ</h4>{% for key in ['panel','monitor','worker','updater'] %}{% set svc=ws.get(key,{}) %}<div class="web-service"><span>▤</span><b>{{svc.get('name',key)}}</b><small data-service="{{key}}-cpu">N/A</small><small data-service="{{key}}-ram">N/A</small><em class="service-state {{'on' if svc.get('status')=='active' else ''}}" data-service="{{key}}-status">{{'Hoạt động' if svc.get('status')=='active' else 'N/A'}}</em></div>{% endfor %}</div>
+    </div>
+  </section>
+
   <section class="ui-panel local-overview-panel">
     <div class="ui-panel-head"><div><h3><svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/></svg>Local Overview</h3><span>IPv4 (A) và IPv6 (AAAA) được tách thành hai kho Local độc lập</span></div><a class="ui-btn ghost sm" href="/locals">Xem chi tiết</a></div>
     {% macro dashboard_local_cards(items, family_label, family_code) -%}
@@ -56,8 +70,8 @@
         <thead><tr><th>Tên miền</th><th>Family</th><th>Local</th><th>Trạng thái</th><th>Rotation</th><th>ACTIVE VPS</th><th>Chờ</th><th>Hết data/Lỗi</th><th>Thao tác</th></tr></thead>
         <tbody>
         {% for p in pools %}
-          <tr>
-            <td><div class="domain-cell"><span class="globe {{'v6' if p.dns_family=='AAAA' else 'v4'}}">◎</span><div><b>{{p.name}}</b><small>{{p.source_group}}{% if p.cf_zone_name %} · {{p.cf_zone_name}}{% endif %}</small></div></div></td>
+          <tr class="dashboard-pool-row {{'family-aaaa' if p.dns_family=='AAAA' else 'family-a'}}">
+            <td><div class="domain-cell"><span class="globe {{'v6' if p.dns_family=='AAAA' else 'v4'}}"><svg class="dns-inline-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4a12 12 0 0 1 0 16M12 4a12 12 0 0 0 0 16"/></svg></span><div><b>{{p.name}}</b><small>{{p.source_group}}{% if p.cf_zone_name %} · {{p.cf_zone_name}}{% endif %}</small></div></div></td>
             <td><span class="family-pill {{'aaaa' if p.dns_family=='AAAA' else 'a'}}">{{'AAAA' if p.dns_family=='AAAA' else 'A'}}</span></td>
             <td>{% for a in p.allocations %}<span class="local-pill">{{a.local_code}}</span>{% endfor %}</td>
             <td>{% if p.active_total >= p.slot_total and p.slot_total>0 %}<span class="status-pill ok">● Hoạt động</span>{% elif p.standby_total>0 %}<span class="status-pill warn">● Thiếu VPS</span>{% else %}<span class="status-pill bad">● Thiếu VPS</span>{% endif %}</td>
@@ -66,14 +80,14 @@
               <div class="active-vps-stack">
               {% set ns=namespace(n=0) %}
               {% for a in p.allocations %}{% for s in a.active %}{% if ns.n < 2 %}{% set active_ip=s.current_ipv6 if p.dns_family=='AAAA' else s.current_ip %}
-                <div class="active-vps-mini"><div><b>{{s.name}}</b><small class="active-ip" title="{{active_ip or '-'}}">{{active_ip or '-'}}</small></div><span>{{'%.0f'|format((s.traffic_month_bytes or 0)/1073741824)}} GB</span></div>{% set ns.n=ns.n+1 %}
+                <div class="active-vps-mini"><div><b><svg class="cell-icon server-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7h.01M7 16h.01M11 7h6M11 16h6"/></svg>{{s.name}}</b><small class="active-ip" title="{{active_ip or '-'}}">{{active_ip or '-'}}</small></div><span>{{'%.0f'|format((s.traffic_month_bytes or 0)/1073741824)}} GB</span></div>{% set ns.n=ns.n+1 %}
               {% endif %}{% endfor %}{% endfor %}
               {% if ns.n==0 %}<span class="muted-text">Chưa có VPS Active</span>{% endif %}
               </div>
             </td>
             <td class="num blue-text">{{p.standby_total}}</td>
             <td class="num orange-text">{{p.unavailable_total}}</td>
-            <td><a class="icon-action" href="/dns-pools?pool={{p.id}}" title="Chi tiết">↗</a></td>
+            <td><a class="dashboard-action" href="/dns-pools?pool={{p.id}}" title="Thao tác"><svg class="dns-inline-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 1.2 1.9 2.2.3.6 2.1 2 .9-.4 2.2 1.4 1.7-1.4 1.7.4 2.2-2 .9-.6 2.1-2.2.3L12 21l-1.2-1.9-2.2-.3-.6-2.1-2-.9.4-2.2L5 12l1.4-1.7L6 8.8l2-.9.6-2.1 2.2-.3L12 3Z"/><circle cx="12" cy="12" r="2.7"/></svg>Thao tác</a></td>
           </tr>
         {% else %}<tr><td colspan="9"><div class="ui-empty">Chưa có DNS Pool.</div></td></tr>{% endfor %}
         </tbody>
@@ -101,3 +115,10 @@
   </section>
 </div>
 {% endblock %}
+{% block scripts %}<script>
+(()=>{const box=document.getElementById('webPanelResources');if(!box)return;let timer=null,busy=false;const every=2000;
+ const fmtBytes=v=>{if(v==null)return'N/A';const u=['B','KB','MB','GB','TB'];let n=Number(v),i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return`${n>=10?Math.round(n):n.toFixed(1)} ${u[i]}`};
+ const pct=(a,b)=>a==null||!b?'N/A':`${Math.round(a*100/b)}%`;const set=(key,value)=>{const e=box.querySelector(`[data-resource="${key}"]`);if(e)e.textContent=value};const meter=(key,value)=>{const e=box.querySelector(`[data-meter="${key}"]`);if(e)e.value=value==null?0:value};
+ const update=async()=>{if(busy||document.hidden||!document.body.contains(box))return;busy=true;try{const r=await fetch('/api/dashboard/web-panel-resources',{credentials:'same-origin',cache:'no-store'});if(!r.ok)throw Error();const d=await r.json();set('uptime',d.uptime_seconds==null?'N/A':`${Math.floor(d.uptime_seconds/86400)} ngày ${Math.floor(d.uptime_seconds%86400/3600)} giờ ${Math.floor(d.uptime_seconds%3600/60)} phút`);set('cpu_pct',d.cpu_pct==null?'N/A':`${d.cpu_pct}%`);set('cpu_count',d.cpu_count==null?'N/A':`${d.cpu_count} vCPU`);set('ram_pct',pct(d.ram_used,d.ram_total));set('ram_bytes',d.ram_used==null||d.ram_total==null?'N/A':`${fmtBytes(d.ram_used)} / ${fmtBytes(d.ram_total)}`);set('disk_pct',pct(d.disk_used,d.disk_total));set('disk_bytes',d.disk_used==null||d.disk_total==null?'N/A':`${fmtBytes(d.disk_used)} / ${fmtBytes(d.disk_total)}`);set('swap_pct',pct(d.swap_used,d.swap_total));set('swap_bytes',d.swap_used==null||d.swap_total==null?'N/A':`${fmtBytes(d.swap_used)} / ${fmtBytes(d.swap_total)}`);set('download',d.network?.download==null?'N/A':`${d.network.download} Mbps`);set('upload',d.network?.upload==null?'N/A':`${d.network.upload} Mbps`);meter('cpu',d.cpu_pct);meter('ram',d.ram_total?pctNumber(d.ram_used,d.ram_total):null);meter('disk',d.disk_total?pctNumber(d.disk_used,d.disk_total):null);meter('swap',d.swap_total?pctNumber(d.swap_used,d.swap_total):null);Object.entries(d.services||{}).forEach(([k,s])=>{const put=(name,val)=>{const e=box.querySelector(`[data-service="${k}-${name}"]`);if(e)e.textContent=val};put('cpu',s.cpu_pct==null?'N/A':`CPU ${s.cpu_pct}%`);put('ram',s.ram_bytes==null?'N/A':`RAM ${fmtBytes(s.ram_bytes)}`);put('status',s.status==='active'?'Hoạt động':'N/A')})}catch(e){}finally{busy=false}};
+ const pctNumber=(a,b)=>a==null||!b?0:a*100/b;const start=()=>{if(!timer&&!document.hidden)update().finally(()=>{if(!document.hidden)timer=setTimeout(()=>{timer=null;start()},every)})};const stop=()=>{if(timer){clearTimeout(timer);timer=null}};document.addEventListener('visibilitychange',()=>document.hidden?stop():start());window.addEventListener('pagehide',stop);start();})();
+</script>{% endblock %}
