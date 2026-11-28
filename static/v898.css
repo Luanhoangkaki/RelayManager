@@ -394,3 +394,26 @@ body.dark .main:has(.dns-ui-page) .dns-hero-copy h2,body.dark .main:has(.dns-ui-
 .history-ui .history-message{color:#344054;overflow-wrap:anywhere}
 .history-ui .history-empty{color:#667085;font-size:12.5px;padding:16px 2px;text-align:center}
 @media (max-width:1200px){.history-ui .history-head{align-items:flex-start;flex-direction:column}.history-ui .history-tabs{width:100%;justify-content:space-between}.history-ui .history-tab{flex:1;justify-content:center;padding:0 10px}}
+
+/* v8.9.9.76 — Online badge in "Tài nguyên VPS Web Panel" (Dashboard only).
+   Cause: `.dashboard-v2 .web-resource-head>div>span` (0,3,2) is more specific than
+   `.dashboard-v2 .resource-online` (0,2,0), so it overrode the colour with #53658a
+   and forced display:block / margin-left:31px / font-size:11px. */
+.dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online{
+  display:inline-block;position:static;margin:0;padding:5px 14px;line-height:1.3;
+  border:1px solid #86EFAC;border-radius:999px;background:#DCFCE7;color:#15803D;
+  font-size:14px;font-weight:600;letter-spacing:0;text-align:center;white-space:nowrap;box-shadow:none
+}
+.dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online::first-letter{color:#16A34A}
+.dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online.offline,
+.dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online.is-offline,
+.dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online[data-state="offline"]{
+  background:#FEE2E2;border-color:#FCA5A5;color:#B91C1C
+}
+.dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online.offline::first-letter,
+.dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online.is-offline::first-letter,
+.dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online[data-state="offline"]::first-letter{color:#DC2626}
+body.dark .dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online{background:#DCFCE7;border-color:#86EFAC;color:#15803D}
+body.dark .dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online.offline,
+body.dark .dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online.is-offline,
+body.dark .dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online[data-state="offline"]{background:#FEE2E2;border-color:#FCA5A5;color:#B91C1C}

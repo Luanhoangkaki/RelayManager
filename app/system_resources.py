@@ -83,19 +83,33 @@ def _systemd_all(units):
         )
     except (OSError, subprocess.TimeoutExpired):
         return {}
-    info, current = {}, None
+    info = {}
+    block = {}
+
+    def flush():
+        unit = block.get("Id", "").strip()
+        if not unit:
+            return
+        raw_pid = block.get("MainPID", "").strip()
+        info[unit] = {
+            "pid": int(raw_pid) if raw_pid.isdigit() and int(raw_pid) > 0 else None,
+            "state": block.get("ActiveState", "").strip() or None,
+        }
+
     for line in result.stdout.splitlines():
+        if not line.strip():
+            flush()
+            block = {}
+            continue
         if "=" not in line:
             continue
         key, value = line.split("=", 1)
-        if key == "Id":
-            current = value.strip()
-            info[current] = {"pid": None, "state": None}
-        elif current and key == "MainPID":
-            value = value.strip()
-            info[current]["pid"] = int(value) if value.isdigit() and int(value) > 0 else None
-        elif current and key == "ActiveState":
-            info[current]["state"] = value.strip() or None
+        # systemctl normally emits Id first, but do not depend on property order.
+        if key == "Id" and "Id" in block:
+            flush()
+            block = {}
+        block[key] = value
+    flush()
     return info
 
 
