@@ -1,30 +1,35 @@
 {% extends "base.html" %}
 {% block page_title %}Tổng quan{% endblock %}
 {% block content %}
-<div class="ops-dashboard">
+<div class="ops-dashboard dashboard-v2">
   <div class="ops-topline">
     <div><h2>Tổng quan hệ thống</h2><p>Kho VPS, Local và DNS Pool trên cùng một màn hình.</p></div>
     <div class="ops-top-actions"><a class="ui-btn ghost" href="/cloudflare-domains">Cloudflare Domains</a><a class="ui-btn primary" href="/dns-pools">＋ Thêm DNS Pool</a></div>
   </div>
 
   <div class="ops-kpis">
-    <div class="ops-kpi"><span class="kpi-icon blue">▦</span><div><small>Tổng VPS</small><b>{{total}}</b><em>Tất cả máy đang quản lý</em></div></div>
-    <div class="ops-kpi"><span class="kpi-icon green">↻</span><div><small>Đang dùng</small><b>{{resource_counts.ACTIVE}}</b><em>Đã được DNS sử dụng</em></div></div>
-    <div class="ops-kpi"><span class="kpi-icon cyan">□</span><div><small>Chờ sử dụng</small><b>{{resource_counts.STANDBY}}</b><em>Sẵn sàng cấp cho DNS</em></div></div>
-    <div class="ops-kpi"><span class="kpi-icon orange">▣</span><div><small>Hết dữ liệu</small><b>{{resource_counts.EXHAUSTED}}</b><em>Chờ reset chu kỳ mới</em></div></div>
-    <div class="ops-kpi"><span class="kpi-icon gray">⌁</span><div><small>Offline</small><b>{{resource_counts.OFFLINE}}</b><em>Mất heartbeat/kết nối</em></div></div>
-    <a class="ops-kpi" href="/servers?filter=blocked" style="text-decoration:none;color:inherit;cursor:pointer"><span class="kpi-icon red">!</span><div><small>Blocked / Lỗi</small><b>{{resource_counts.BLOCKED}}</b><em>Không cấp vào DNS</em></div></a>
+    <div class="ops-kpi"><span class="kpi-icon blue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/></svg></span><div><small>Tổng VPS</small><b>{{total}}</b><em>Tất cả máy đang quản lý</em></div></div>
+    <div class="ops-kpi"><span class="kpi-icon green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg></span><div><small>Đang dùng</small><b>{{resource_counts.ACTIVE}}</b><em>Đã được DNS sử dụng</em></div></div>
+    <div class="ops-kpi"><span class="kpi-icon cyan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><div><small>Chờ sử dụng</small><b>{{resource_counts.STANDBY}}</b><em>Sẵn sàng cấp cho DNS</em></div></div>
+    <div class="ops-kpi"><span class="kpi-icon orange"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 4 16 4 16 0V5M4 12v6c0 4 16 4 16 0v-6"/></svg></span><div><small>Hết dữ liệu</small><b>{{resource_counts.EXHAUSTED}}</b><em>Chờ reset chu kỳ mới</em></div></div>
+    <div class="ops-kpi"><span class="kpi-icon gray"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m6 18 12-12"/></svg></span><div><small>Offline</small><b>{{resource_counts.OFFLINE}}</b><em>Mất heartbeat/kết nối</em></div></div>
+    <a class="ops-kpi" href="/servers?filter=blocked" style="text-decoration:none;color:inherit;cursor:pointer"><span class="kpi-icon red"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6zM12 8v5m0 3h.01"/></svg></span><div><small>Blocked / Lỗi</small><b>{{resource_counts.BLOCKED}}</b><em>Không cấp vào DNS</em></div></a>
   </div>
 
   <section class="ui-panel local-overview-panel">
-    <div class="ui-panel-head"><div><h3>Local Overview</h3><span>IPv4 (A) và IPv6 (AAAA) được tách thành hai kho Local độc lập</span></div><a class="ui-btn ghost sm" href="/locals">Xem chi tiết</a></div>
+    <div class="ui-panel-head"><div><h3><svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/></svg>Local Overview</h3><span>IPv4 (A) và IPv6 (AAAA) được tách thành hai kho Local độc lập</span></div><a class="ui-btn ghost sm" href="/locals">Xem chi tiết</a></div>
     {% macro dashboard_local_cards(items, family_label, family_code) -%}
     <div class="local-card-grid">
       {% for l in items %}
+      {% set total_l=l.total or 0 %}
+      {% set p_active=((l.ACTIVE*100/total_l)|round|int) if total_l else 0 %}
+      {% set p_standby=(((l.ACTIVE+l.STANDBY)*100/total_l)|round|int) if total_l else 0 %}
+      {% set p_exhausted=(((l.ACTIVE+l.STANDBY+l.EXHAUSTED)*100/total_l)|round|int) if total_l else 0 %}
+      {% set p_offline=(((l.ACTIVE+l.STANDBY+l.EXHAUSTED+l.OFFLINE)*100/total_l)|round|int) if total_l else 0 %}
       <a class="local-summary-card {% if selected_local==l.local_code and selected_family==l.dns_family %}selected{% endif %}" href="/?local={{l.local_code|urlencode}}&family={{l.dns_family|urlencode}}">
-        <div class="local-card-top"><div class="local-title"><span class="local-pin">⌖</span><b>{{l.local_code}}</b><span class="family-chip {{'v6' if l.dns_family=='AAAA' else 'v4'}}">{{family_label}}</span></div><strong>{{l.total}} VPS</strong></div>
+        <div class="local-card-top"><div class="local-title"><span class="local-pin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/></svg></span><b>{{l.local_code}}</b><span class="family-chip {{'v6' if l.dns_family=='AAAA' else 'v4'}}">{{family_label}}</span></div><strong>{{l.total}} VPS</strong></div>
         <div class="local-card-body">
-          <div class="local-ring" style="--avail:{{ ((l.STANDBY*100/l.total)|round|int) if l.total else 0 }}"><span><b>{{l.total}}</b><small>Tổng</small></span></div>
+          <div class="local-ring" style="--avail:{{ ((l.STANDBY*100/total_l)|round|int) if total_l else 0 }};--p1:{{p_active}}%;--p2:{{p_standby}}%;--p3:{{p_exhausted}}%;--p4:{{p_offline}}%"><span><b>{{l.total}}</b><small>Tổng</small></span></div>
           <div class="local-stats">
             <div><i class="dot green"></i><span>Đang dùng</span><b>{{l.ACTIVE}}</b></div>
             <div><i class="dot blue"></i><span>Chờ sử dụng</span><b>{{l.STANDBY}}</b></div>
@@ -45,17 +50,18 @@
   </section>
 
   <section class="ui-panel dns-compact-panel">
-    <div class="ui-panel-head"><div><h3>DNS Pool</h3><span>Mỗi Pool có thể giữ số VPS Active riêng theo từng Local</span></div><div class="panel-actions"><a class="ui-btn ghost sm" href="/cloudflare-domains">Tên miền CF</a><a class="ui-btn primary sm" href="/dns-pools">＋ Thêm DNS Pool</a></div></div>
+    <div class="ui-panel-head"><div><h3><svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 4 16 4 16 0V5M4 12v6c0 4 16 4 16 0v-6"/></svg>DNS Pool</h3><span>Mỗi Pool có thể giữ số VPS Active riêng theo từng Local</span></div><div class="panel-actions"><a class="ui-btn ghost sm" href="/cloudflare-domains">Tên miền CF</a><a class="ui-btn primary sm" href="/dns-pools">＋ Thêm DNS Pool</a></div></div>
     <div class="dns-pool-table-wrap">
       <table class="dns-pool-compact-table">
-        <thead><tr><th>Tên miền</th><th>Local</th><th>Trạng thái</th><th>Rotation</th><th>ACTIVE VPS</th><th>Chờ</th><th>Hết data/Lỗi</th><th>Thao tác</th></tr></thead>
+        <thead><tr><th>Tên miền</th><th>Family</th><th>Local</th><th>Trạng thái</th><th>Rotation</th><th>ACTIVE VPS</th><th>Chờ</th><th>Hết data/Lỗi</th><th>Thao tác</th></tr></thead>
         <tbody>
         {% for p in pools %}
           <tr>
-            <td><div class="domain-cell"><span class="globe">◎</span><div><b>{{p.name}}</b><small>{{p.source_group}}{% if p.cf_zone_name %} · {{p.cf_zone_name}}{% endif %}</small></div></div></td>
+            <td><div class="domain-cell"><span class="globe {{'v6' if p.dns_family=='AAAA' else 'v4'}}">◎</span><div><b>{{p.name}}</b><small>{{p.source_group}}{% if p.cf_zone_name %} · {{p.cf_zone_name}}{% endif %}</small></div></div></td>
+            <td><span class="family-pill {{'aaaa' if p.dns_family=='AAAA' else 'a'}}">{{'AAAA' if p.dns_family=='AAAA' else 'A'}}</span></td>
             <td>{% for a in p.allocations %}<span class="local-pill">{{a.local_code}}</span>{% endfor %}</td>
-            <td>{% if p.active_total >= p.slot_total and p.slot_total>0 %}<span class="status-pill ok">Hoạt động</span>{% elif p.standby_total>0 %}<span class="status-pill warn">Thiếu VPS</span>{% else %}<span class="status-pill bad">Thiếu VPS</span>{% endif %}</td>
-            <td><span class="status-pill {% if p.rotation_enabled %}ok{% else %}muted{% endif %}">{{'ON' if p.rotation_enabled else 'OFF'}}</span></td>
+            <td>{% if p.active_total >= p.slot_total and p.slot_total>0 %}<span class="status-pill ok">● Hoạt động</span>{% elif p.standby_total>0 %}<span class="status-pill warn">● Thiếu VPS</span>{% else %}<span class="status-pill bad">● Thiếu VPS</span>{% endif %}</td>
+            <td><span class="status-pill {% if p.rotation_enabled %}ok{% else %}muted{% endif %}">⟳ {{'ON' if p.rotation_enabled else 'OFF'}}</span></td>
             <td>
               <div class="active-vps-stack">
               {% set ns=namespace(n=0) %}
@@ -69,14 +75,14 @@
             <td class="num orange-text">{{p.unavailable_total}}</td>
             <td><a class="icon-action" href="/dns-pools?pool={{p.id}}" title="Chi tiết">↗</a></td>
           </tr>
-        {% else %}<tr><td colspan="8"><div class="ui-empty">Chưa có DNS Pool.</div></td></tr>{% endfor %}
+        {% else %}<tr><td colspan="9"><div class="ui-empty">Chưa có DNS Pool.</div></td></tr>{% endfor %}
         </tbody>
       </table>
     </div>
   </section>
 
   <section class="ui-panel local-detail-panel">
-    <div class="ui-panel-head"><div><h3>Chi tiết Local: {{selected_local or '-'}} {% if selected_family=='A' %}<span class="family-chip v4">A</span>{% elif selected_family=='AAAA' %}<span class="family-chip v6">AAAA</span>{% elif selected_family=='NONE' %}<span class="family-chip">NONE</span>{% endif %}</h3><span>{{local_servers|length}} VPS trong đúng kho Local/family này</span></div><a class="ui-btn ghost sm" href="/servers">Mở quản lý VPS</a></div>
+    <div class="ui-panel-head"><div><h3><svg class="section-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M11 6.5h6M11 17.5h6"/></svg>Chi tiết Local: {{selected_local or '-'}} {% if selected_family=='A' %}<span class="family-chip v4">A</span>{% elif selected_family=='AAAA' %}<span class="family-chip v6">AAAA</span>{% elif selected_family=='NONE' %}<span class="family-chip">NONE</span>{% endif %}</h3><span>{{local_servers|length}} VPS trong đúng kho Local/family này</span></div><a class="ui-btn ghost sm" href="/servers">Mở quản lý VPS</a></div>
     <div class="status-filter-row">
       <span class="filter-chip active">Tất cả <b>{{local_servers|length}}</b></span>
       <span class="filter-chip green">Đang dùng <b>{{local_servers|selectattr('resource_state','equalto','ACTIVE')|list|length}}</b></span>
@@ -89,12 +95,9 @@
       {% for s in local_servers %}<tr>
         <td><b>{{s.name}}</b></td><td><span>{{s.current_ip or '-'}}</span><small>{{s.current_ipv6 or '-'}}</small></td><td>{{s.dns_name or '-'}}</td>
         <td><span class="resource-pill {{s.resource_state|lower}}">{% if s.resource_state=='ACTIVE' %}ĐANG DÙNG{% elif s.resource_state=='STANDBY' %}CHỜ SỬ DỤNG{% elif s.resource_state=='EXHAUSTED' %}HẾT DỮ LIỆU{% elif s.resource_state=='OFFLINE' %}OFFLINE{% else %}BLOCKED / LỖI{% endif %}</span></td>
-        <td><b>{{'%.1f'|format(s.traffic_gb)}} GB</b></td><td>{{'%.0f'|format(s.traffic_limit_gb)}} GB</td><td><div class="traffic-mini"><i style="width:{{s.traffic_pct}}%"></i></div><small>{{s.traffic_pct}}%</small></td><td>{{s.group_name or 'Default'}}</td><td><a class="icon-action" href="/servers#vps-{{s.id}}">✎</a></td>
+        <td><b>{{'%.1f'|format(s.traffic_gb)}} GB</b></td><td>{{'%.0f'|format(s.traffic_limit_gb)}} GB</td><td><div class="traffic-mini {% if s.traffic_pct>=100 %}full{% endif %}"><i style="width:{{s.traffic_pct}}%"></i></div><small>{{s.traffic_pct}}%</small></td><td>{{s.group_name or 'Default'}}</td><td><a class="icon-action" href="/servers#vps-{{s.id}}">✎</a></td>
       </tr>{% else %}<tr><td colspan="9"><div class="ui-empty">Local này chưa có VPS.</div></td></tr>{% endfor %}
     </tbody></table></div>
   </section>
 </div>
-<style>
-.dashboard-family-section{margin-top:14px}.dashboard-family-section:first-of-type{margin-top:0}.dashboard-family-section .family-section-title{display:flex;align-items:center;gap:8px;margin:0 0 8px 4px}.dashboard-family-section .family-section-title h3{margin:0;font-size:14px}.family-chip{display:inline-flex;align-items:center;padding:3px 7px;border-radius:999px;background:#f1f5f9;color:#475569;font-size:9px;font-weight:700;white-space:nowrap}.family-chip.v4{background:#eaf2ff;color:#2563eb}.family-chip.v6{background:#f0eaff;color:#7c3aed}
-</style>
 {% endblock %}
