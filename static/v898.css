@@ -417,3 +417,81 @@ body.dark .dashboard-v2 .web-panel-resources .web-resource-head .web-resource-st
 body.dark .dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online.offline,
 body.dark .dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online.is-offline,
 body.dark .dashboard-v2 .web-panel-resources .web-resource-head .web-resource-state .resource-online[data-state="offline"]{background:#FEE2E2;border-color:#FCA5A5;color:#B91C1C}
+
+/* v8.9.9.79 — DNS Pool / cột ACTIVE VPS: thẻ hai dòng cho IPv4 (A) và IPv6 (AAAA) */
+.dns-ui-page .dns-pool-compact-table .active-vps-stack{min-width:0}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0}
+.dns-ui-page .dns-pool-compact-table .active-vps-line{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.dns-ui-page .dns-pool-compact-table .active-vps-name{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto}
+.dns-ui-page .dns-pool-compact-table .active-vps-name .cell-icon{flex:0 0 auto}
+.dns-ui-page .dns-pool-compact-table .active-vps-name b{display:block;min-width:0;font-size:12px;line-height:1.3;font-weight:750;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;word-break:break-word}
+.dns-ui-page .dns-pool-compact-table .active-vps-local{flex:0 0 auto;display:inline-flex;align-items:center;min-height:19px;padding:0 7px;border-radius:999px;font-size:9.5px;font-weight:750;line-height:1;white-space:nowrap}
+.dns-ui-page .dns-pool-compact-table .active-vps-ip-line .active-ip{flex:1 1 auto;min-width:0;margin:2px 0 0;font-size:11px;line-height:1.35;font-weight:650;white-space:normal;overflow-wrap:anywhere;word-break:break-word;text-overflow:clip;font-variant-numeric:tabular-nums}
+.dns-ui-page .dns-pool-compact-table .ip-copy{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-width:24px;height:24px;padding:0 5px;border:1px solid transparent;border-radius:7px;background:#fff;cursor:pointer;line-height:1;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+.dns-ui-page .dns-pool-compact-table .ip-copy svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:0 0 auto}
+.dns-ui-page .dns-pool-compact-table .ip-copy .ip-copy-check{display:none}
+.dns-ui-page .dns-pool-compact-table .ip-copy .ip-copy-label{display:none;font-size:9.5px;font-weight:750;white-space:nowrap}
+.dns-ui-page .dns-pool-compact-table .ip-copy:focus-visible{outline:2px solid currentColor;outline-offset:1px}
+.dns-ui-page .dns-pool-compact-table .ip-copy.is-copied .ip-copy-icon{display:none}
+.dns-ui-page .dns-pool-compact-table .ip-copy.is-copied .ip-copy-check{display:block}
+.dns-ui-page .dns-pool-compact-table .ip-copy.is-copied .ip-copy-label,
+.dns-ui-page .dns-pool-compact-table .ip-copy.is-error .ip-copy-label{display:inline}
+.dns-ui-page .dns-pool-compact-table .ip-copy.is-copied,
+.dns-ui-page .dns-pool-compact-table .ip-copy.is-error{padding:0 8px 0 7px}
+
+/* IPv4 (A) — giữ bảng màu xanh dương hiện tại */
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v4{background:#f7fbff;border:1px solid #cfe2fb}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .active-vps-name b{color:#1d3f76}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .active-ip{color:#1769d2}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .active-vps-local{background:#eaf2ff;color:#1769d2}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .ip-copy{border-color:#cfe2fb;color:#1769d2}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .ip-copy:hover{background:#eaf2ff;border-color:#8db8f0}
+
+/* IPv6 (AAAA) — giữ bảng màu tím hiện tại */
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v6{background:#fbf7ff;border:1px solid #e2d2fa}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .active-vps-name b{color:#4c2388}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .active-ip{color:#7c3aed}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .active-vps-local{background:#f1e8ff;color:#8a3bd8}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .ip-copy{border-color:#e2d2fa;color:#8a3bd8}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .ip-copy:hover{background:#f3e8ff;border-color:#c9a8f2}
+
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.is-empty{justify-content:center}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini.is-empty .muted-text{font-size:10px}
+
+/* Trạng thái copy: thành công (tích + "Đã sao chép") / lỗi, tự trả về sau 1,5s */
+.dns-ui-page .dns-pool-compact-table .active-vps-mini .ip-copy.is-copied,
+.dns-ui-page .dns-pool-compact-table .active-vps-mini .ip-copy.is-copied:hover{background:#eafaf0;border-color:#b6e7c9;color:#148546}
+.dns-ui-page .dns-pool-compact-table .active-vps-mini .ip-copy.is-error{background:#fff0f0;border-color:#f7c4c4;color:#d83434}
+
+/* Dark mode */
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v4{background:#13253a;border-color:#365777}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .active-vps-name b{color:#e9f1ff}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .active-ip{color:#9bc4ff}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .active-vps-local{background:#1b3554;color:#9bc4ff}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .ip-copy{background:#142942;border-color:#365777;color:#9bc4ff}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v4 .ip-copy:hover{background:#1b3554;border-color:#5d9be5}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v6{background:#1e1733;border-color:#4b3a70}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .active-vps-name b{color:#efe2ff}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .active-ip{color:#c9a6ff}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .active-vps-local{background:#2a2044;color:#c9a6ff}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .ip-copy{background:#221a3a;border-color:#463365;color:#c9a6ff}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini.v6 .ip-copy:hover{background:#2a2044;border-color:#6d4fa3}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini .ip-copy.is-copied,
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini .ip-copy.is-copied:hover{background:#10281e;border-color:#245b44;color:#bfe6cf}
+body.dark .dns-ui-page .dns-pool-compact-table .active-vps-mini .ip-copy.is-error{background:#331a1a;border-color:#6b2b2b;color:#fca5a5}
+
+/* v8.9.9.79 — cân đối 11 cột bảng DNS Pool: fixed layout, đủ chỗ cho ACTIVE VPS và nút Thao tác ở 1440 + sidebar mở */
+.dns-ui-page .dns-pool-compact-table{table-layout:fixed;min-width:1142px}
+.dns-ui-page .dns-pool-compact-table thead th{padding-left:6px;padding-right:6px;white-space:normal;line-height:1.25}
+.dns-ui-page .dns-pool-compact-table tbody .pool-row>td{padding-left:6px;padding-right:6px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(1){width:194px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(2){width:82px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(3){width:123px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(4){width:72px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(5){width:42px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(6){width:50px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(7){width:259px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(8){width:40px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(9){width:76px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(10){width:62px}
+.dns-ui-page .dns-pool-compact-table th:nth-child(11){width:142px}
