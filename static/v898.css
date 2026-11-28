@@ -99,12 +99,9 @@ body.dark .dashboard-v2 .section-icon{color:#7fb0ff}body.dark .dashboard-v2 .loc
 .dns-ui-page .traffic-bar{height:7px;border-radius:999px;background:#e3eaf7;overflow:hidden}
 .dns-ui-page .traffic-bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#3b7bff,#7a5cff);transition:width .2s}
 .dns-ui-page .traffic-info small{font-size:10px;font-weight:600;color:#7a89a6}
-.dns-ui-page .dns-edit-details{margin-top:14px;border:1px solid #e2e8f8;border-radius:12px;background:#fff;overflow:hidden}
-.dns-ui-page .dns-edit-details summary{display:flex;align-items:center;gap:8px;padding:11px 14px;font-size:12px;font-weight:750;color:#2455cf;cursor:pointer;list-style:none}
-.dns-ui-page .dns-edit-details summary::-webkit-details-marker{display:none}
-.dns-ui-page .dns-edit-details summary::before{content:"▸";font-size:10px;transition:transform .15s}
-.dns-ui-page .dns-edit-details[open] summary::before{transform:rotate(90deg)}
-.dns-ui-page .dns-edit-form{padding:0 14px 14px;border-top:1px solid #eef2fb}
+.dns-ui-page .dns-edit-heading{margin-top:14px;padding:12px 2px 0;border-top:1px solid #e2e8f8}
+.dns-ui-page .dns-edit-heading h4{margin:0;font-size:12px;font-weight:750;color:#2455cf}
+.dns-ui-page .dns-edit-form{padding:0 2px 0}
 .dns-ui-page .dns-edit-form .ui-form-grid{margin-top:12px}
 .dns-ui-page .dns-edit-form label>span{font-size:11px;color:#43547c}
 .dns-ui-page .dns-edit-form input,.dns-ui-page .dns-edit-form select{height:36px;border-color:#d9e2f2;border-radius:8px;font-size:12px}
@@ -133,7 +130,7 @@ body.dark .dns-ui-page .dns-detail-card{background:linear-gradient(140deg,#0e182
 body.dark .dns-ui-page .dns-detail-title h3{color:#e9eef6}
 body.dark .dns-ui-page .dns-detail-head>span{color:#96a2b4}
 body.dark .dns-ui-page .dns-detail-title select{background:#111c2b;border-color:#2a3a50;color:#c3d1e6}
-body.dark .dns-ui-page .dns-slot-panel,body.dark .dns-ui-page .dns-active-panel,body.dark .dns-ui-page .dns-edit-details{background:#111c2b;border-color:#2a3a50;box-shadow:none}
+body.dark .dns-ui-page .dns-slot-panel,body.dark .dns-ui-page .dns-active-panel{background:#111c2b;border-color:#2a3a50;box-shadow:none}
 body.dark .dns-ui-page .dns-slot-panel h4,body.dark .dns-ui-page .dns-active-panel h4{color:#c3d1e6}
 body.dark .dns-ui-page .allocation-row{border-color:#223146}
 body.dark .dns-ui-page .allocation-row>div:first-child b{color:#e9eef6}
@@ -151,7 +148,8 @@ body.dark .dns-ui-page .active-vps-info small{color:#8b99ad}
 body.dark .dns-ui-page .traffic-info{color:#c3d1e6}
 body.dark .dns-ui-page .traffic-bar{background:#22314a}
 body.dark .dns-ui-page .traffic-info small{color:#8b99ad}
-body.dark .dns-ui-page .dns-edit-details summary{color:#8fbcff}
+body.dark .dns-ui-page .dns-edit-heading{border-color:#26364a}
+body.dark .dns-ui-page .dns-edit-heading h4{color:#8fbcff}
 body.dark .dns-ui-page .dns-edit-form{border-color:#26364a}
 body.dark .dns-ui-page .dns-edit-form input,body.dark .dns-ui-page .dns-edit-form select{background:#111c2b;border-color:#2a3a50;color:#e9eef6}
 body.dark .dns-ui-page .local-pick-option{border-color:#2a3a50;background:#111c2b}
