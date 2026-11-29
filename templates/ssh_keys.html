@@ -2,122 +2,138 @@
 {% block title %}SSH Keys · Relay Manager{% endblock %}
 {% block page_title %}SSH Keys{% endblock %}
 {% block content %}
-<section class="v81-hero v81-hero-blue">
-  <span class="v81-hero-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 3 3-2 2 1 1-2 2-1-1-2 2-2-2Z"/></svg></span>
-  <div><h2>SSH Keys an toàn</h2><p>Quản lý khóa xác thực tập trung, kiểm tra fingerprint trước khi dùng cho VPS.</p></div>
-  <span class="v81-hero-pill">Bảo mật</span>
+<section class="ssh82-hero" aria-label="Quản lý SSH Keys">
+  <img class="ssh82-hero-bg" src="{{ url_for('static', filename='images/ssh-keys/ssh-banner-bg.webp') }}" alt="" aria-hidden="true">
+  <div class="ssh82-hero-content">
+    <img class="ssh82-hero-icon-image" src="{{ url_for('static', filename='images/ssh-keys/ssh-key-icon.webp') }}" alt="" aria-hidden="true">
+    <div class="ssh82-hero-copy">
+      <b>RELAY MANAGER</b>
+      <h2>Quản lý SSH Keys</h2>
+      <p>Lưu Private Key, đối chiếu Public Key và tái sử dụng cho nhiều VPS.</p>
+    </div>
+  </div>
+  <img class="ssh82-hero-art-image" src="{{ url_for('static', filename='images/ssh-keys/ssh-hero.webp') }}" alt="" aria-hidden="true">
 </section>
 
-<div class="ssh-layout">
-  <section class="panel ssh-form-card">
-    <div class="panel-heading split">
-      <div>
-        <h2>Quản lý SSH Keys</h2>
-        <p class="section-subtitle">Lưu Private Key, đối chiếu Public Key và tái sử dụng cho nhiều VPS.</p>
-      </div>
-      <span class="soft-badge">Key Manager</span>
+<div class="ssh82-layout">
+  <section class="panel ssh82-form-card">
+    <div class="ssh82-card-heading">
+      <h2><span class="ssh82-plus" aria-hidden="true">+</span>Thêm / Cập nhật SSH Key</h2>
+      <span class="ssh82-manager-badge">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v18H7zM4 7h3m-3 5h3m-3 5h3m7-10h3m-3 4h3m-3 4h3"/></svg>
+        Key Manager
+      </span>
     </div>
-
-    <form method="post" enctype="multipart/form-data" class="ssh-key-form">
-      <div class="ssh-row two">
-        <div class="field">
-          <label>Tên Key</label>
-          <input name="name" required placeholder="AWS Singapore">
+    <form method="post" enctype="multipart/form-data" class="ssh-key-form ssh82-form">
+      <div class="ssh82-fields-two">
+        <div class="field ssh82-field">
+          <label for="ssh-name">Tên Key <em>*</em></label>
+          <div class="ssh82-input-wrap">
+            <span aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/></svg></span>
+            <input id="ssh-name" name="name" required placeholder="AWS Singapore">
+          </div>
         </div>
-        <div class="field">
-          <label>Ghi chú</label>
-          <input name="note" placeholder="Ví dụ: Key do nhà cung cấp cấp">
-        </div>
-      </div>
-
-      <div class="field">
-        <label>Private Key — cách 1: Upload file</label>
-        <div class="file-box">
-          <input type="file" name="key_file" accept=".pem,.key,.txt">
-          <span>Hỗ trợ .pem / .key / .txt</span>
+        <div class="field ssh82-field">
+          <label for="ssh-note">Ghi chú</label>
+          <div class="ssh82-input-wrap">
+            <span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m15 4 5 5-9 9H6v-5zM13 6l5 5M5 20h14"/></svg></span>
+            <input id="ssh-note" name="note" placeholder="Ví dụ: Key do nhà cung cấp cấp">
+          </div>
         </div>
       </div>
 
-      <div class="ssh-row two key-panes">
-        <div class="field">
-          <label>Private Key — cách 2: Dán trực tiếp</label>
-          <textarea name="key_text" rows="11" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----
+      <div class="field ssh82-field">
+        <label for="ssh-file">Private Key — cách 1: Upload file</label>
+        <div class="ssh82-file-box">
+          <label class="ssh82-file-button" for="ssh-file">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M5 14v5h14v-5"/></svg>
+            Chọn tệp
+          </label>
+          <input id="ssh-file" type="file" name="key_file" accept=".pem,.key,.txt">
+          <span>Không có tệp nào được chọn</span>
+          <small>Hỗ trợ .pem / .key / .txt</small>
+        </div>
+      </div>
+
+      <div class="ssh82-fields-two ssh82-key-panes">
+        <div class="field ssh82-field">
+          <label for="ssh-private">Private Key — cách 2: Dán trực tiếp</label>
+          <div class="ssh82-textarea-wrap">
+            <span aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></span>
+            <textarea id="ssh-private" name="key_text" rows="6" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----
 ...
 -----END OPENSSH PRIVATE KEY-----"></textarea>
-          <small>Chỉ dùng một trong hai cách: Upload file HOẶC dán Private Key.</small>
+          </div>
+          <small><svg class="ssh82-info-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6m0-9h.01"/></svg> Chỉ dùng một trong hai cách: Upload file HOẶC dán Private Key.</small>
         </div>
-
-        <div class="field">
-          <label>Public Key <span class="optional">(tùy chọn)</span></label>
-          <textarea name="public_key" rows="11" placeholder="ssh-ed25519 AAAAC3...&#10;hoặc&#10;ssh-rsa AAAAB3..."></textarea>
-          <small>Để trống: Relay Manager tự sinh từ Private Key. Nếu nhập: hệ thống kiểm tra hai key có cùng một cặp.</small>
-        </div>
-      </div>
-
-      <div class="ssh-help-box">
-        <div class="help-icon">i</div>
-        <div>
-          <b>Cách hoạt động</b>
-          <p>Relay Manager dùng <b>Private Key</b> để SSH vào VPS. Public Key tương ứng phải tồn tại trong <code>~/.ssh/authorized_keys</code> trên VPS.</p>
+        <div class="field ssh82-field">
+          <label for="ssh-public">Public Key <span>(tùy chọn)</span></label>
+          <div class="ssh82-textarea-wrap">
+            <span aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 3 3-2 2 1 1-2 2-1-1-2 2-2-2Z"/></svg></span>
+            <textarea id="ssh-public" name="public_key" rows="6" placeholder="ssh-ed25519 AAAAC3...
+hoặc
+ssh-rsa AAAAB3..."></textarea>
+          </div>
+          <small><svg class="ssh82-info-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6m0-9h.01"/></svg> Để trống: Relay Manager tự sinh từ Private Key. Nếu nhập: hệ thống kiểm tra hai key có cùng một cặp.</small>
         </div>
       </div>
 
-      <div class="form-actions">
-        <button class="primary-btn" type="submit">Lưu & kiểm tra Key</button>
+      <div class="ssh82-help-row">
+        <div class="ssh82-help">
+          <span aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 10v6m0-9h.01"/></svg></span>
+          <div><b>Cách hoạt động</b><p>Relay Manager dùng <strong>Private Key</strong> để SSH vào VPS. Public Key tương ứng phải tồn tại trong <code>~/.ssh/authorized_keys</code> trên VPS.</p></div>
+        </div>
+        <button class="ssh82-save" type="submit">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h12l3 3v13H5zM8 4v6h8V4M8 17h8"/></svg>
+          Lưu &amp; kiểm tra Key
+        </button>
       </div>
     </form>
   </section>
 
-  <section class="panel ssh-side-card">
-    <div class="panel-heading"><h2>Trạng thái xác minh</h2></div>
-    <div class="verify-list">
-      <div><span class="verify-dot"></span><b>Private Key</b><small>Được kiểm tra bằng ssh-keygen khi lưu.</small></div>
-      <div><span class="verify-dot"></span><b>Public Key</b><small>Có thể tự sinh từ Private Key.</small></div>
-      <div><span class="verify-dot"></span><b>Fingerprint</b><small>Tự động tạo để đối chiếu key.</small></div>
+  <section class="panel ssh82-status-card">
+    <div class="ssh82-status-heading">
+      <span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 20 6v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6z"/><path d="m9 12 2 2 4-5"/></svg></span>
+      <h2>Trạng thái xác minh</h2>
+    </div>
+    <div class="ssh82-verify-list">
+      <div class="private">
+        <i aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></i>
+        <div><b>Private Key</b><small>Được kiểm tra bằng ssh-keygen khi lưu.</small></div>
+        <span class="ssh82-verify-dot" aria-label="Trạng thái sẵn sàng"></span>
+      </div>
+      <div class="public">
+        <i aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 3 3-2 2 1 1-2 2-1-1-2 2-2-2Z"/></svg></i>
+        <div><b>Public Key</b><small>Có thể tự sinh từ Private Key.</small></div>
+        <span class="ssh82-verify-dot" aria-label="Trạng thái sẵn sàng"></span>
+      </div>
+      <div class="finger">
+        <i aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 4a7 7 0 0 0-7 7m7-4a4 4 0 0 0-4 4m4-1a1 1 0 0 0-1 1v7m5-7a4 4 0 0 0-4-4m7 4a7 7 0 0 0-7-7m7 7v4a7 7 0 0 1-2 5m-10-9v3a7 7 0 0 0 2 5"/></svg></i>
+        <div><b>Fingerprint</b><small>Tự động tạo để đối chiếu key.</small></div>
+        <span class="ssh82-verify-dot" aria-label="Trạng thái sẵn sàng"></span>
+      </div>
     </div>
   </section>
 </div>
 
-<section class="panel page-panel mt">
-  <div class="panel-heading split">
-    <div>
-      <h2>SSH Keys đã lưu</h2>
-      <p class="section-subtitle">Các key đang được Relay Manager quản lý.</p>
-    </div>
-    <span class="soft-badge">{{ ssh_keys|length }} key</span>
+<section class="panel ssh82-saved">
+  <div class="ssh82-saved-heading">
+    <div><h2><span aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16"/><circle cx="8" cy="5" r="1" fill="currentColor"/><circle cx="8" cy="12" r="1" fill="currentColor"/><circle cx="8" cy="19" r="1" fill="currentColor"/></svg></span> SSH Keys đã lưu</h2><p>Các key đang được Relay Manager quản lý.</p></div>
+    <span class="ssh82-count">{{ ssh_keys|length }} key</span>
   </div>
-
   <div class="table-wrap ssh-table-wrap">
     <table class="vps-table ssh-table">
-      <thead>
-        <tr>
-          <th>Tên</th>
-          <th>Loại</th>
-          <th>Fingerprint</th>
-          <th>Public Key</th>
-          <th>Dùng bởi</th>
-          <th>Ghi chú</th>
-          <th>Thao tác</th>
-        </tr>
-      </thead>
+      <thead><tr><th>Tên</th><th>Loại</th><th>Fingerprint</th><th>Public Key</th><th>Dùng bởi</th><th>Ghi chú</th><th>Thao tác</th></tr></thead>
       <tbody>
       {% for k in ssh_keys %}
         <tr>
-          <td><b>{{k.name}}</b></td>
-          <td><span class="key-type">{{k.key_type or '-'}}</span></td>
-          <td><code class="fingerprint">{{k.fingerprint or '-'}}</code></td>
-          <td>
-            {% if k.public_key %}
-              <a class="public-link" href="/ssh-keys/{{k.id}}/public" target="_blank">Xem / sao chép</a>
-            {% else %}-{% endif %}
-          </td>
-          <td><span class="used-count">{{k.used_count}}</span></td>
-          <td>{{k.note or '-'}}</td>
-          <td>
-            <form method="post" action="/ssh-keys/{{k.id}}/delete" onsubmit="return confirm('Xóa SSH Key này?')">
-              <button class="action-btn delete" type="submit">⌫</button>
-            </form>
-          </td>
+          <td><b><span class="ssh82-server-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h5M12 17.5h5"/></svg></span>{{ k.name }}</b></td>
+          <td><span class="ssh82-key-type">{{ k.key_type or '-' }}</span></td>
+          <td><code class="fingerprint">{{ k.fingerprint or '-' }}</code></td>
+          <td>{% if k.public_key %}<a class="public-link" href="/ssh-keys/{{ k.id }}/public" target="_blank"><svg class="ssh82-public-link-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-5 9.5-5 9.5 5 9.5 5-3.5 5-9.5 5-9.5-5-9.5-5Z"/><circle cx="12" cy="12" r="2.5"/></svg> Xem / sao chép</a>{% else %}-{% endif %}</td>
+          <td><span class="ssh82-used">{{ k.used_count }}</span></td>
+          <td>{{ k.note or '-' }}</td>
+          <td><form method="post" action="/ssh-keys/{{ k.id }}/delete" onsubmit="return confirm('Xóa SSH Key này?')"><button class="ssh82-delete" type="submit" aria-label="Xóa SSH Key"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 11v6m4-6v6M9 7V4h6v3m-9 0 1 14h10l1-14"/></svg></button></form></td>
         </tr>
       {% else %}
         <tr><td colspan="7"><div class="empty">Chưa có SSH Key nào được lưu.</div></td></tr>
@@ -126,5 +142,10 @@
     </table>
   </div>
 </section>
-
+<script>
+  document.getElementById('ssh-file')?.addEventListener('change', function () {
+    const status = this.closest('.ssh82-file-box')?.querySelector(':scope > span');
+    if (status) status.textContent = this.files?.[0]?.name || 'Không có tệp nào được chọn';
+  });
+</script>
 {% endblock %}
