@@ -19,12 +19,16 @@
 </div>
 {% endblock %}
 {% block content %}
+<section class="v81-hero v81-hero-blue">
+  <span class="v81-hero-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h5M12 17.5h5"/></svg></span>
+  <div><h2>Quản lý VPS</h2><p>Trạng thái, tài nguyên heartbeat, IP và thao tác vận hành trong một danh sách.</p></div>
+  <span class="v81-hero-pill">Heartbeat hiện có</span>
+</section>
 
 
 <section class="panel page-panel vps-manager-head">
   <div class="panel-heading split vps-top-heading">
     <div>
-      <h2>Quản lý VPS</h2>
       <p class="section-subtitle">Thêm từng VPS hoặc nhập hàng loạt, sau đó cài Relay Agent từ lệnh được tạo riêng cho từng máy.</p>
     </div>
     <span class="soft-badge">{{servers|length}} VPS</span>
@@ -237,6 +241,7 @@
     <th class="select-col"><input type="checkbox" class="select-group-vps" title="Chọn tất cả VPS đang hiển thị trong nhóm này"></th>
     <th>VPS</th>
     <th>IP / Dữ liệu</th>
+    <th>Tài nguyên</th>
     <th>Kết nối</th>
     <th>DNS</th>
     <th>Quản lý</th>
@@ -267,6 +272,23 @@
       <span class="traffic-label">Dữ liệu:</span> {{ '%.2f'|format((s.traffic_month_bytes or 0)/1073741824) }} GB
       {% if s.traffic_limit_override_gb %}<span> / {{s.traffic_limit_override_gb|round(1)}} GB</span>{% endif %}
       {% if s.rotation_selected %}<span class="slot-chip">DNS SLOT</span>{% endif %}
+    </div>
+  </td>
+
+  <td class="resource-cell" data-label="Tài nguyên">
+    <div class="resource-strip" title="{% if s.resource_fresh %}Heartbeat tài nguyên mới nhất{% else %}Chưa có dữ liệu tài nguyên mới{% endif %}">
+      {% set resource_values = [
+        ('CPU', s.resource_cpu_pct, 100, 'cpu'),
+        ('RAM', s.resource_ram_used_bytes, s.resource_ram_total_bytes, 'ram'),
+        ('SSD', s.resource_disk_used_bytes, s.resource_disk_total_bytes, 'ssd')
+      ] %}
+      {% for label, used, total, tone in resource_values %}
+        {% set valid = (s.status or '')|upper == 'ONLINE' and s.resource_fresh and used is not none and total is not none and total|float > 0 and used|float >= 0 and used|float <= total|float %}
+        {% if valid %}{% set pct = ((used|float * 100 / total|float)|round(0)|int) %}{% else %}{% set pct = 0 %}{% endif %}
+        <span class="resource-meter {{tone}} {% if not valid %}is-na{% endif %}">
+          <b>{{label}}</b><i><em style="width:{{pct}}%"></em></i><strong>{% if valid %}{{pct}}%{% else %}N/A{% endif %}</strong>
+        </span>
+      {% endfor %}
     </div>
   </td>
 
@@ -642,6 +664,20 @@ line-height:1!important;list-style:none!important;cursor:pointer!important}
 @media(max-width:899px){
 .server-list-table .row-manage{display:block!important;width:100%!important}
 .server-list-table .row-manage>summary.manage-kebab{width:42px!important;min-width:42px!important;height:36px!important;margin-left:auto!important}}
+@media(max-width:899px){
+.server-list-table td.resource-cell{display:grid!important}
+.server-list-table td.resource-cell .resource-strip{width:100%}
+}
+.server-list-table th:nth-child(2),.server-list-table td:nth-child(2){width:14%!important}
+.server-list-table th:nth-child(3),.server-list-table td:nth-child(3){width:21%!important}
+.server-list-table th:nth-child(4),.server-list-table td:nth-child(4){width:14%!important}
+.server-list-table th:nth-child(5),.server-list-table td:nth-child(5){width:16%!important}
+.server-list-table th:nth-child(6),.server-list-table td:nth-child(6){width:17%!important}
+.server-list-table th:nth-child(7),.server-list-table td:nth-child(7){width:15%!important}
+.server-list-table th:nth-child(1),.server-list-table td:nth-child(1){width:3%!important;min-width:30px!important}
+.resource-strip{display:flex!important;flex-direction:column!important;gap:7px!important;margin-top:0!important;max-width:none!important}
+@media(min-width:900px) and (max-width:1100px){.resource-strip{width:100%!important}.resource-meter{grid-template-columns:24px minmax(24px,1fr) 30px!important;gap:3px!important}}
+.resource-meter{display:grid!important;grid-template-columns:27px minmax(48px,1fr) 34px!important;align-items:center!important;gap:5px!important}
 </style>
 
 {% endblock %}

@@ -1,6 +1,11 @@
 {% extends "base.html" %}
 {% block page_title %}Nhóm VPS / DNS{% endblock %}
 {% block content %}
+<section class="v81-hero v81-hero-purple">
+  <span class="v81-hero-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5M3 16l9 5 9-5"/></svg></span>
+  <div><h2>Nhóm VPS / DNS</h2><p>Quản lý cấu hình DNS độc lập và chính sách Pool theo từng nhóm.</p></div>
+  <span class="v81-hero-pill">Bảo vệ Default</span>
+</section>
 <style>
 .group-table{
   width:100%;
@@ -142,6 +147,11 @@
   align-items:end;
 }
 
+@media (max-width:1780px){
+  .create-settings-grid{
+    grid-template-columns:repeat(4,minmax(0,1fr));
+  }
+}
 @media (max-width:1500px){
   .group-settings-grid,
   .create-settings-grid{
@@ -336,8 +346,12 @@
   </div>
 </section>
 
-<section class="panel page-panel">
-  <div class="panel-heading"><h2>＋ Tạo nhóm DNS mới</h2></div>
+<section class="panel page-panel group-create-panel">
+  <div class="panel-heading split">
+    <div><h2>+ Tạo nhóm VPS mới</h2><p class="muted">Form mặc định được thu gọn để bảng nhóm dễ theo dõi.</p></div>
+    <button type="button" class="outline-small group-create-toggle" id="groupCreateToggle" aria-expanded="false" aria-controls="groupCreateBody">Mở form</button>
+  </div>
+  <div id="groupCreateBody" class="group-create-body" hidden>
 
   <form method="post" class="group-create-form">
     <label class="nyanpass-field">
@@ -404,7 +418,28 @@
       <button class="primary-btn create-btn">Tạo nhóm độc lập</button>
     </div>
   </form>
+  </div>
 </section>
+
+<style>
+.group-create-toggle{min-width:100px}
+.group-create-body{padding-top:4px}
+body.dark .group-create-toggle{background:#111c2b;color:#eaf0f7;border-color:#304158}
+</style>
+
+<script>
+document.addEventListener('DOMContentLoaded', function(){
+  const toggle=document.getElementById('groupCreateToggle');
+  const body=document.getElementById('groupCreateBody');
+  if(!toggle || !body) return;
+  toggle.addEventListener('click', function(){
+    const open=body.hidden;
+    body.hidden=!open;
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.textContent=open ? 'Thu gọn' : 'Mở form';
+  });
+});
+</script>
 
 <script>
 document.addEventListener('DOMContentLoaded', function(){

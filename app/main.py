@@ -796,6 +796,16 @@ def ensure_schema():
     safe_add_column(conn, "servers", "local_code", "local_code TEXT")
     safe_add_column(conn, "servers", "local_source", "local_source TEXT DEFAULT 'manual'")
     safe_add_column(conn, "servers", "local_updated_at", "local_updated_at TEXT")
+    # V8.9.9.81: persist detected physical location independently from the
+    # administrator-controlled allocation Local. Existing auto rows are copied
+    # once; manual Local values remain unchanged.
+    safe_add_column(conn, "servers", "actual_location_code", "actual_location_code TEXT")
+    conn.execute("""
+        UPDATE servers SET actual_location_code=UPPER(TRIM(local_code))
+        WHERE (actual_location_code IS NULL OR TRIM(actual_location_code)='')
+          AND LOWER(TRIM(COALESCE(local_source,'')))='auto'
+          AND UPPER(TRIM(COALESCE(local_code,''))) IN ('JP','HK','SG')
+    """)
     # V8.9.7.5: explicit admin DNS removal must survive heartbeat/monitor resync.
     safe_add_column(conn, "servers", "manual_dns_disabled", "manual_dns_disabled INTEGER DEFAULT 0")
     # Latest VPS resource snapshot only. No history and no monitoring worker.
@@ -2756,7 +2766,7 @@ def _pool_register_unattached_record(conn,pool,local_code,server_row,family,rid,
         (pool["id"],local_code,server_row["id"],family,rid,expected,str(reason or "assignment insert failed"),now,now))
     conn.commit()
 
-def _pool_finalize_created_assignment(conn,pool,local_code,candidate,ra,r6,cfg,handoff_id=None):
+def _pool_finalize_created_assignment(conn,pool,local_code,candidate,ra,r6,cfg,handoff_id=None,lease_token=None):
     """Atomically validate a just-created candidate and publish ACTIVE ownership.
 
     Cloudflare ADD is a network operation, so the VPS may change IP/eligibility
@@ -2769,6 +2779,14 @@ def _pool_finalize_created_assignment(conn,pool,local_code,candidate,ra,r6,cfg,h
     original_content=str(candidate["current_ip"] or "").strip() if family=="A" else str(candidate["current_ipv6"] or "").strip()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if lease_token is not None:
+            live_pool=conn.execute("SELECT enabled,control_enabled FROM dns_pools WHERE id=?",(pool["id"],)).fetchone()
+            live_lease=conn.execute("SELECT token FROM dns_pool_cycle_leases WHERE pool_id=?",(pool["id"],)).fetchone()
+            if (not live_pool or int(live_pool["enabled"] or 0)!=1 or
+                    int(live_pool["control_enabled"] or 0)!=1):
+                conn.rollback(); return False,"POOL_CONTROLLER_OFF"
+            if not live_lease or str(live_lease["token"] or "")!=str(lease_token):
+                conn.rollback(); return False,"LEASE_LOST"
         fresh=conn.execute("SELECT * FROM servers WHERE id=?",(candidate["id"],)).fetchone()
         if not fresh:
             conn.rollback(); return False,"SERVER_DELETED"
@@ -3128,6 +3146,21 @@ def _pool_cycle_lease_end(conn,pool_id,token):
         try: conn.rollback()
         except Exception: pass
 
+def _pool_cycle_lease_is_live(conn,pool_id,token):
+    """Short DB-only gate before a handoff cleanup DNS operation."""
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        pool=conn.execute("SELECT enabled,control_enabled FROM dns_pools WHERE id=?",(int(pool_id),)).fetchone()
+        lease=conn.execute("SELECT token FROM dns_pool_cycle_leases WHERE pool_id=?",(int(pool_id),)).fetchone()
+        live=bool(pool and int(pool["enabled"] or 0)==1 and int(pool["control_enabled"] or 0)==1 and
+                  lease and str(lease["token"] or "")==str(token or ""))
+        conn.rollback()
+        return live
+    except Exception:
+        try: conn.rollback()
+        except Exception: pass
+        return False
+
 def _active_pool_cycle_lease(conn, *, pool_id=None, source_group=None, cf_domain_id=None):
     clauses=[]; args=[]
     if pool_id is not None: clauses.append("l.pool_id=?"); args.append(int(pool_id))
@@ -3339,7 +3372,7 @@ def dns_pool_controller_cycle():
                                     _pool_register_unattached_record(conn,pool,lc,cand,fam,rid,f"ORPHAN assignment insert failed: {ins_e}")
                                 conn.execute("UPDATE dns_pool_handoffs SET phase='ERROR',error=?,updated_at=? WHERE id=?",(oe,now,h["id"]));conn.commit();continue
                             try:
-                                finalized,final_reason=_pool_finalize_created_assignment(conn,pool,lc,cand,ra,r6,cfg,handoff_id=h["id"])
+                                finalized,final_reason=_pool_finalize_created_assignment(conn,pool,lc,cand,ra,r6,cfg,handoff_id=h["id"],lease_token=lease_token)
                             except Exception as ins_e:
                                 conn.rollback()
                                 _pool_discard_uncommitted_records(conn,cf_cfg,zid,pool,lc,cand,ra,r6,f"FINALIZE_DB_ERROR:{ins_e}")
@@ -3373,6 +3406,9 @@ def dns_pool_controller_cycle():
                             # Remove ONLY the replacement ownership, verify deletion, then
                             # reopen the handoff so another standby can be selected.
                             try:
+                                if not _pool_cycle_lease_is_live(conn,pool["id"],lease_token):
+                                    conn.execute("UPDATE dns_pool_handoffs SET phase='CONFIRMED',error=?,updated_at=? WHERE id=?",
+                                                 ("Controller OFF hoặc cycle lease đã mất; giữ DNS cũ, chờ reconciliation.",utcnow(),h["id"])); conn.commit(); continue
                                 _pool_delete_assignment_records(conn,cf_cfg,zid,newa)
                                 fresh_new=conn.execute("SELECT record_id_a,record_id_aaaa FROM dns_pool_assignments WHERE id=?",(newa["id"],)).fetchone()
                                 if fresh_new and fresh_new["record_id_a"] is None and fresh_new["record_id_aaaa"] is None:
@@ -3397,6 +3433,9 @@ def dns_pool_controller_cycle():
                                     "WARNING",newa["server_id"])
                             continue
                         try:
+                            if not _pool_cycle_lease_is_live(conn,pool["id"],lease_token):
+                                conn.execute("UPDATE dns_pool_handoffs SET phase='CONFIRMED',error=?,updated_at=? WHERE id=?",
+                                             ("Controller OFF hoặc cycle lease đã mất; giữ DNS cũ, chờ reconciliation.",utcnow(),h["id"])); conn.commit(); continue
                             conn.execute("UPDATE dns_pool_handoffs SET phase='REMOVING',updated_at=? WHERE id=?",(utcnow(),h["id"]));conn.commit()
                             _pool_delete_assignment_records(conn,cf_cfg,zid,old)
                             cur=conn.execute("DELETE FROM dns_pool_assignments WHERE id=? AND record_id_a IS NULL AND record_id_aaaa IS NULL",(old["id"],));conn.commit()
@@ -3493,7 +3532,7 @@ def dns_pool_controller_cycle():
                             _pool_register_unattached_record(conn,pool,lc,cand,fam,rid,f"ORPHAN assignment insert failed: {ins_e}")
                         break
                     try:
-                        finalized,final_reason=_pool_finalize_created_assignment(conn,pool,lc,cand,ra,r6,cfg)
+                        finalized,final_reason=_pool_finalize_created_assignment(conn,pool,lc,cand,ra,r6,cfg,lease_token=lease_token)
                     except Exception as ins_e:
                         conn.rollback()
                         _pool_discard_uncommitted_records(conn,cf_cfg,zid,pool,lc,cand,ra,r6,f"FINALIZE_DB_ERROR:{ins_e}")
@@ -4027,6 +4066,23 @@ def servers_page():
         item["china_gate"] = china_dns_gate(row, cfg)
         item["china_effective_enabled"] = bool(row["china_check_enabled"]) and global_china_enabled
         item["china_outbound_status"] = str(row["china_outbound_status"] or "UNKNOWN").upper()
+
+        # Reuse the heartbeat snapshot already stored on the server row.  The
+        # VPS page must not start a second polling path or display stale values.
+        item["resource_fresh"] = False
+        local_code = str(item.get("local_code") or "").strip().upper()
+        actual_location_code = str(item.get("actual_location_code") or "").strip().upper()
+        if actual_location_code in ("JP", "HK", "SG"):
+            item["actual_location_code"] = actual_location_code
+        resource_ts = str(item.get("resource_updated_at") or "").strip()
+        if resource_ts:
+            try:
+                resource_dt = datetime.fromisoformat(resource_ts)
+                if resource_dt.tzinfo is None:
+                    resource_dt = resource_dt.replace(tzinfo=timezone.utc)
+                item["resource_fresh"] = resource_dt >= (datetime.now(timezone.utc) - timedelta(seconds=60))
+            except Exception:
+                pass
 
         # Compact China UI follows the DNS family of this group.
         families=china_check_families_for_server(row,cfg)
@@ -5347,7 +5403,11 @@ def locals_page():
         elif bool(cfg.get('traffic_data_check_enabled',False)) and limit>0 and used>=limit: state='EXHAUSTED'
         elif int(row['id']) in pool_active_ids or int(row['rotation_selected'] or 0)==1 or str(row['cloudflare_record_id'] or '').strip() or str(row['cloudflare_record_id_v6'] or '').strip(): state='ACTIVE'
         else: state='STANDBY'
-        d.update(resource_state=state,traffic_gb=used,traffic_limit_gb=limit,traffic_limit_source=limit_source,traffic_pct=min(100,round(used*100/limit)) if limit>0 else 0,local_display=lc,dns_family_display=fam)
+        local_source = str(row["local_source"] or "").strip().lower() if "local_source" in row.keys() else ""
+        actual_location_code = str(row["actual_location_code"] or "").strip().upper() if "actual_location_code" in row.keys() else ""
+        if actual_location_code not in ("JP", "HK", "SG"):
+            actual_location_code = ""
+        d.update(resource_state=state,traffic_gb=used,traffic_limit_gb=limit,traffic_limit_source=limit_source,traffic_pct=min(100,round(used*100/limit)) if limit>0 else 0,local_display=lc,dns_family_display=fam,actual_location_code=actual_location_code,local_source=local_source)
         family_servers[fam].append(d)
         b=family_maps[fam].setdefault(lc,{'local_code':lc,'dns_family':fam,'total_count':0,'ACTIVE':0,'STANDBY':0,'EXHAUSTED':0,'OFFLINE':0,'BLOCKED':0,'traffic_gb':0.0})
         b['total_count']+=1;b[state]+=1;b['traffic_gb']+=used
@@ -7247,13 +7307,18 @@ def heartbeat():
             WHERE id=?""",(server_id,))
     current_local=str(row["local_code"] or "").strip().upper() if "local_code" in row.keys() else ""
     local_source=str(row["local_source"] or "").strip().lower() if "local_source" in row.keys() else ""
-    # Auto Local is metadata-only and must stay lightweight: do not rewrite the
-    # same value on every heartbeat. The WHERE clause re-checks ownership at
-    # write time so a concurrent manual admin change cannot be overwritten.
+    # Preserve the v8.0 Local AUTO behavior: an unset Local, or a Local
+    # previously assigned automatically, may follow the detected hint. The
+    # write-time WHERE guard keeps a concurrent/manual Local assignment safe.
     if local_hint and local_hint != current_local and (not current_local or local_source=="auto"):
         conn.execute("""UPDATE servers SET local_code=?,local_source='auto',local_updated_at=?,updated_at=?
                         WHERE id=? AND (TRIM(COALESCE(local_code,''))='' OR LOWER(TRIM(COALESCE(local_source,'')))='auto')""",
                      (local_hint,now,now,server_id))
+    # Physical location is independent from allocation Local. A manual Local
+    # must not overwrite or erase the detected actual location.
+    if local_hint:
+        conn.execute("""UPDATE servers SET actual_location_code=?,updated_at=? WHERE id=?""",
+                     (local_hint,now,server_id))
     conn.commit()
     conn.close()
     try:
