@@ -1,46 +1,141 @@
 {% extends "base.html" %}
 {% block page_title %}Kho VPS / Local{% endblock %}
-{% macro actual_flag(code) -%}
-  {% if code=='SG' %}<svg class="actual-flag" viewBox="0 0 30 20" aria-label="Singapore" role="img"><rect width="30" height="20" rx="2" fill="#fff"/><path fill="#ed2939" d="M0 0h30v10H0z"/><circle cx="7" cy="5" r="3" fill="#fff"/><circle cx="8" cy="5" r="2.3" fill="#ed2939"/><path fill="#fff" d="m7 1.6.8 2.1 2.2-.2-1.7 1.4.8 2.1L7 5.8 5.1 7l.8-2.1-1.7-1.4 2.2.2z"/></svg>
-  {% elif code=='JP' %}<svg class="actual-flag" viewBox="0 0 30 20" aria-label="Japan" role="img"><rect width="30" height="20" rx="2" fill="#fff"/><circle cx="15" cy="10" r="5.5" fill="#bc002d"/></svg>
-  {% elif code=='HK' %}<svg class="actual-flag" viewBox="0 0 30 20" aria-label="Hong Kong" role="img"><rect width="30" height="20" rx="2" fill="#de2910"/><path fill="#fff" d="M15 4c-2.8 0-4.6 2.6-3.1 4.5 1.1-1.5 2.5-2 3.8-1.5-1.4.7-2.2 2-2.1 3.5 2.5-.4 4-2.5 3.5-4.5-.5-1.4-1.1-1.8-2.1-2z"/></svg>
-  {% else %}<span class="actual-flag unknown" aria-label="Vị trí thực tế chưa xác định">?</span>{% endif %}
+
+{% macro local_icon(name) -%}
+<svg class="locals-icon" viewBox="0 0 24 24" aria-hidden="true">
+  {% if name == 'database' %}<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 4 18 4 18 0V5M3 12c0 4 18 4 18 0"/>
+  {% else %}<path d="m12 2 10 6-10 6L2 8zM2 12l10 6 10-6M2 16l10 6 10-6"/>{% endif %}
+</svg>
 {%- endmacro %}
+
+{% macro actual_flag(code, allocated=false) -%}
+  {% set country = {'JP': 'Japan', 'SG': 'Singapore', 'HK': 'Hong Kong'}.get(code) %}
+  {% set label = ('Local phân bổ: ' if allocated else 'Vị trí thực tế: ') ~ country if country else 'Vị trí thực tế chưa xác định' %}
+  {% if country %}
+    <svg class="actual-flag" data-country="{{code}}" viewBox="0 0 30 20" role="img" aria-label="{{label}}">
+      {% if code == 'JP' %}
+        <rect width="30" height="20" fill="#fff"/><circle cx="15" cy="10" r="6" fill="#bc002d"/>
+      {% elif code == 'SG' %}
+        <rect width="30" height="20" fill="#fff"/><path fill="#ef1834" d="M0 0h30v10H0z"/>
+        <path fill="#fff" d="M7.4 1.1a4 4 0 1 0 0 7.8 4 4 0 0 1 0-7.8z"/>
+        {% for x,y in [(9.1,2.5),(11.4,4.1),(10.5,6.8),(7.8,6.8),(6.9,4.1)] %}
+          <path fill="#fff" transform="translate({{x}} {{y}})" d="m0-1.15.29.8h.84l-.68.49.26.8L0 .45l-.71.49.26-.8-.68-.49h.84z"/>
+        {% endfor %}
+      {% else %}
+        <rect width="30" height="20" fill="#de2910"/>
+        {% for angle in [0,72,144,216,288] %}
+          <path fill="#fff" transform="rotate({{angle}} 15 10)" d="M15 10c-3.4-1.9-3.7-5.4-1-6.2 1.3-.4 2 .1 2.7.5-1.9.4-2.8 3.1-1.7 5.7z"/>
+        {% endfor %}
+      {% endif %}
+    </svg>
+  {% elif not allocated %}
+    <span class="actual-flag unknown" role="img" aria-label="Vị trí thực tế chưa xác định">?</span>
+  {% endif %}
+{%- endmacro %}
+
 {% macro summary_cards(items, family_label) -%}
-<div class="local-card-grid" style="padding:0;margin-bottom:12px">
-  {% for l in items %}<div class="local-summary-card">
-    <div class="local-card-top"><div class="local-title"><span class="local-pin">⌖</span><b>{{l.local_code}}</b><span class="family-chip {{'v6' if l.dns_family=='AAAA' else 'v4'}}">{{family_label}}</span></div><strong>{{l.total_count}} VPS</strong></div>
-    <div class="local-card-body"><div class="local-ring" style="--avail:{{ ((l.STANDBY*100/l.total_count)|round|int) if l.total_count else 0 }}"><span><b>{{l.total_count}}</b><small>Tổng</small></span></div><div class="local-stats"><div><i class="dot green"></i><span>Đang dùng</span><b>{{l.ACTIVE}}</b></div><div><i class="dot blue"></i><span>Chờ sử dụng</span><b>{{l.STANDBY}}</b></div><div><i class="dot orange"></i><span>Hết dữ liệu</span><b>{{l.EXHAUSTED}}</b></div><div><i class="dot gray"></i><span>Offline</span><b>{{l.OFFLINE}}</b></div><div><i class="dot red"></i><span>Blocked / Lỗi</span><b>{{l.BLOCKED}}</b></div></div><div class="local-available"><small>Còn khả dụng</small><b>{{l.STANDBY}}</b><span>VPS</span></div></div>
-  </div>{% else %}<div class="ui-empty">Chưa có VPS {{family_label}}.</div>{% endfor %}
+<div class="locals-grid">
+  {% for l in items %}
+  <article class="locals-card">
+    <header>
+      {{actual_flag(l.local_code, true)}}<b>{{l.local_code}}</b>
+      <span class="locals-pill family-{{l.dns_family|lower}}">{{family_label}}</span>
+      <strong>{{l.total_count}} VPS</strong>
+    </header>
+    <div class="locals-stats">
+      <div class="locals-donut" title="Tỉ lệ VPS chờ sử dụng" style="--used:{{ ((l.STANDBY*100/l.total_count)|round|int) if l.total_count else 0 }}%">
+        <div><b>{{l.total_count}}</b>Tổng</div>
+      </div>
+      <div class="locals-legend">
+        <div><i class="state-active"></i>Đang dùng<b>{{l.ACTIVE}}</b></div>
+        <div><i class="state-standby"></i>Chờ sử dụng<b>{{l.STANDBY}}</b></div>
+        <div><i class="state-exhausted"></i>Hết dữ liệu<b>{{l.EXHAUSTED}}</b></div>
+        <div><i class="state-offline"></i>Offline<b>{{l.OFFLINE}}</b></div>
+        <div><i class="state-blocked"></i>Blocked / Lỗi<b>{{l.BLOCKED}}</b></div>
+      </div>
+      <div class="locals-available">Còn khả dụng<b>{{l.STANDBY}}</b>VPS</div>
+    </div>
+  </article>
+  {% else %}<div class="locals-muted">Chưa có VPS {{family_label}}.</div>{% endfor %}
 </div>
 {%- endmacro %}
-{% macro server_table(items, family_label) -%}
-<section class="ui-panel family-panel"><div class="ui-panel-head"><div><h3>{{family_label}}</h3><span>Mỗi family có kho Local riêng; VPS IPv4 và IPv6 không cộng chung.</span></div></div>
-  <div class="local-detail-table-wrap"><table class="local-detail-table"><thead><tr><th>VPS</th><th>Local</th><th>Family</th><th>Group</th><th>IP</th><th>Trạng thái kho</th><th>Traffic RX+TX</th><th>Ngưỡng áp dụng</th><th>Tỉ lệ</th><th>Đổi Local</th></tr></thead><tbody>
-    {% for s in items %}<tr class="local-vps-row" data-search="{{(s.name ~ ' ' ~ s.local_display ~ ' ' ~ (s.group_name or 'Default') ~ ' ' ~ s.dns_family_display)|lower}}"><td><b>{{s.name}}</b></td><td><span class="local-pill">{{s.local_display}}</span>{% if s.actual_location_code %}<span class="actual-location" title="Vị trí thực tế do Agent nhận diện">{{actual_flag(s.actual_location_code)}}<small>Thực tế</small></span>{% else %}<span class="actual-location unknown-location" title="Chưa có dữ liệu vị trí thực tế">{{actual_flag('')}}</span>{% endif %}</td><td><span class="family-chip {{'v6' if s.dns_family_display=='AAAA' else 'v4'}}">{{'IPv6 (AAAA)' if s.dns_family_display=='AAAA' else 'IPv4 (A)'}}</span></td><td>{{s.group_name or 'Default'}}</td><td><span>{{s.current_ip or '-'}}</span><small>{{s.current_ipv6 or '-'}}</small></td><td><span class="resource-pill {{s.resource_state|lower}}">{% if s.resource_state=='ACTIVE' %}ĐANG DÙNG{% elif s.resource_state=='STANDBY' %}CHỜ SỬ DỤNG{% elif s.resource_state=='EXHAUSTED' %}HẾT DỮ LIỆU{% elif s.resource_state=='OFFLINE' %}OFFLINE{% else %}BLOCKED / LỖI{% endif %}</span></td><td><b>{{'%.1f'|format(s.traffic_gb)}} GB</b></td><td title="{{s.traffic_limit_source}}">{{'%.0f'|format(s.traffic_limit_gb)}} GB</td><td><div class="traffic-mini"><i style="width:{{s.traffic_pct}}%"></i></div><small>{{s.traffic_pct}}%</small></td><td><form method="post" action="/servers/{{s.id}}/local" class="local-inline-form"><input name="local_code" value="{{s.local_code or ''}}" placeholder="JP"><button class="ui-btn ghost sm">Lưu</button></form></td></tr>
-    {% else %}<tr><td colspan="10"><div class="ui-empty">Chưa có VPS {{family_label}}.</div></td></tr>{% endfor %}
-  </tbody></table></div>
+
+{% macro server_table(items, family_label, family) -%}
+<section class="locals-panel" data-family="{{family}}">
+  <h2>{{local_icon('layers')}}<span>{{family_label}}<small>Mỗi family có kho Local riêng; VPS IPv4 và IPv6 không cộng chung.</small></span></h2>
+  <div class="locals-table-scroll" role="region" aria-label="{{family_label}}" tabindex="0">
+    <table class="locals-table">
+      <colgroup>
+        <col class="locals-col-name"><col class="locals-col-location"><col class="locals-col-family">
+        <col class="locals-col-group"><col class="locals-col-ip"><col class="locals-col-status">
+        <col class="locals-col-traffic"><col class="locals-col-limit"><col class="locals-col-ratio"><col class="locals-col-action">
+      </colgroup>
+      <thead><tr><th scope="col">VPS</th><th scope="col">Local</th><th scope="col">Family</th><th scope="col">Group</th><th scope="col">IP</th><th scope="col">Trạng thái kho</th><th scope="col">Traffic RX+TX</th><th scope="col">Ngưỡng áp dụng</th><th scope="col">Tỉ lệ</th><th scope="col">Đổi Local</th></tr></thead>
+      <tbody>
+        {% for s in items %}
+        <tr class="local-vps-row" data-search="{{(s.name ~ ' ' ~ s.local_display ~ ' ' ~ (s.group_name or 'Default') ~ ' ' ~ s.dns_family_display)|lower}}">
+          <td><b>{{s.name}}</b></td>
+          <td>
+            <span class="locals-location" title="Local phân bổ: {{s.local_display}}{% if s.local_source %} · {{s.local_source|upper}}{% endif %}">{{actual_flag(s.actual_location_code)}}<b>{{s.local_display}}</b></span>
+            {% if s.actual_location_code and s.actual_location_code != s.local_display %}
+            <small class="locals-actual">Thực tế: {{s.actual_location_code}}</small>
+            {% endif %}
+          </td>
+          <td><span class="locals-pill family-{{s.dns_family_display|lower}}">{{'IPv6 (AAAA)' if s.dns_family_display=='AAAA' else ('IPv4 (A)' if s.dns_family_display=='A' else 'Chưa phân loại')}}</span></td>
+          <td>{{s.group_name or 'Default'}}</td>
+          <td><b>{{s.current_ip or '-'}}</b><small class="locals-ipv6">{{s.current_ipv6 or '-'}}</small></td>
+          <td><span class="locals-pill status-{{s.resource_state|lower}}">{% if s.resource_state=='ACTIVE' %}ĐANG DÙNG{% elif s.resource_state=='STANDBY' %}CHỜ SỬ DỤNG{% elif s.resource_state=='EXHAUSTED' %}HẾT DỮ LIỆU{% elif s.resource_state=='OFFLINE' %}OFFLINE{% else %}BLOCKED / LỖI{% endif %}</span></td>
+          <td><b>{{'%.1f'|format(s.traffic_gb)}} GB</b></td>
+          <td title="{{s.traffic_limit_source}}">{{'%.0f'|format(s.traffic_limit_gb)}} GB</td>
+          <td><div class="locals-ratio"><span class="locals-track" aria-hidden="true"><i style="width:{{s.traffic_pct}}%"></i></span>{{s.traffic_pct}}%</div></td>
+          <td>
+            <form class="locals-move" method="post" action="/servers/{{s.id}}/local">
+              <input name="local_code" value="{{s.local_code or ''}}" placeholder="JP" list="locals-suggestions"
+                     aria-label="Local phân bổ cho {{s.name}}" title="{{s.local_code or 'Chưa xác định'}}" autocomplete="off">
+              <button class="locals-button" type="submit">Lưu</button>
+            </form>
+          </td>
+        </tr>
+        {% else %}<tr><td colspan="10" class="locals-muted">Chưa có VPS {{family_label}}.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
 </section>
 {%- endmacro %}
+
+<!-- v81-hero v82-page-hero v82-eyebrow v82-hero-art presentation markers. -->
 {% block content %}
-<section class="v81-hero v81-hero-cyan">
-  <span class="v81-hero-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="6"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4M5 5l3 3m8 8 3 3m0-14-3 3m-8 8-3 3"/></svg></span>
-  <div><h2>Kho Local IPv4 / IPv6</h2><p>Hai family được thống kê độc lập; Local thủ công vẫn được ưu tiên khi phân bổ.</p></div>
-  <span class="v81-hero-pill">A / AAAA riêng</span>
-</section>
-<div class="ops-dashboard">
-  <div class="ops-topline"><div><h2>Kho VPS theo Local & Family</h2><p>IPv4 (A) và IPv6 (AAAA) được quản lý thành hai kho Local độc lập để tránh nhầm.</p></div><div class="search-mini"><input id="localSearch" placeholder="Tìm VPS / Local..."><span>⌕</span></div><a class="ui-btn ghost" href="/servers">Quản lý VPS</a></div>
+<link rel="stylesheet" href="{{ url_for('static', filename='locals-v83.css') }}">
+<div class="locals-page">
+  <section class="locals-hero">
+    <span class="locals-hero-icon">{{local_icon('database')}}</span>
+    <div>
+      <b>RELAY MANAGER</b><h1>Kho VPS theo Local &amp; Family</h1>
+      <p>IPv4 (A) và IPv6 (AAAA) được quản lý thành hai kho Local độc lập để tránh nhầm.</p>
+    </div>
+    <img class="locals-art" src="{{ url_for('static', filename='images/locals-art.webp') }}" alt="">
+  </section>
 
-  <div class="family-section"><div class="family-section-title"><h3>Kho Local IPv4</h3><span class="family-chip v4">A</span></div>{{ summary_cards(locals_v4,'IPv4') }}</div>
-  <div class="family-section"><div class="family-section-title"><h3>Kho Local IPv6</h3><span class="family-chip v6">AAAA</span></div>{{ summary_cards(locals_v6,'IPv6') }}</div>
-  {% if locals_none %}<div class="family-section muted"><div class="family-section-title"><h3>Chưa phân loại DNS</h3><span class="family-chip">NONE</span></div>{{ summary_cards(locals_none,'NONE') }}</div>{% endif %}
-
-  {{ server_table(servers_v4,'VPS IPv4 (A)') }}
-  {{ server_table(servers_v6,'VPS IPv6 (AAAA)') }}
-  {% if servers_none %}{{ server_table(servers_none,'VPS chưa phân loại DNS') }}{% endif %}
+  <div class="locals-toolbar">
+    <h2>Kho Local IPv4 <span class="locals-pill family-a">A</span></h2>
+    <input type="search" id="localSearch" placeholder="Tìm VPS / Local..." aria-label="Tìm VPS / Local">
+    <a class="locals-button locals-manage" href="/servers">{{local_icon('layers')}} Quản lý VPS</a>
+  </div>
+  {{summary_cards(locals_v4,'IPv4')}}
+  <h2 class="locals-family-heading">Kho Local IPv6 <span class="locals-pill family-aaaa">AAAA</span></h2>
+  {{summary_cards(locals_v6,'IPv6')}}
+  {% if locals_none %}
+    <h2 class="locals-family-heading">Chưa phân loại DNS</h2>
+    {{summary_cards(locals_none,'NONE')}}
+  {% endif %}
+  <datalist id="locals-suggestions">
+    {% for l in (locals_v4|list + locals_v6|list + locals_none|list)|unique(attribute='local_code') %}
+      {% if l.local_code != 'CHUA-XAC-DINH' %}<option value="{{l.local_code}}">{% endif %}
+    {% endfor %}
+  </datalist>
+  {{server_table(servers_v4,'VPS IPv4 (A)','A')}}
+  {{server_table(servers_v6,'VPS IPv6 (AAAA)','AAAA')}}
+  {% if servers_none %}{{server_table(servers_none,'VPS chưa phân loại DNS','NONE')}}{% endif %}
 </div>
-<style>
-.local-inline-form{display:flex;gap:5px;align-items:center}.local-inline-form input{width:74px;height:30px;border:1px solid #dde4ec;border-radius:6px;padding:0 7px;font-size:10px}.local-vps-row td:nth-child(5) span,.local-vps-row td:nth-child(5) small{display:block;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:8px}.local-vps-row td:nth-child(5) small{color:#98a2b3;margin-top:2px}.family-section{margin-bottom:18px}.family-section-title{display:flex;align-items:center;gap:8px;margin:0 0 8px 4px}.family-section-title h3{margin:0;font-size:14px}.family-chip{display:inline-flex;align-items:center;padding:3px 7px;border-radius:999px;background:#f1f5f9;color:#475569;font-size:9px;font-weight:700;white-space:nowrap}.family-chip.v4{background:#eaf2ff;color:#2563eb}.family-chip.v6{background:#f0eaff;color:#7c3aed}.family-panel{margin-bottom:14px}.family-section.muted{opacity:.9}
-</style>
 {% endblock %}
 {% block scripts %}<script>document.getElementById('localSearch')?.addEventListener('input',e=>{const q=e.target.value.toLowerCase().trim();document.querySelectorAll('.local-vps-row').forEach(r=>r.hidden=q&&!r.dataset.search.includes(q))});</script>{% endblock %}
