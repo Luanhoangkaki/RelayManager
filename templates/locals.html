@@ -37,6 +37,8 @@
 <div class="locals-grid">
   {% for l in items %}
   <article class="locals-card">
+    <button class="locals-card-filter" type="button" data-local="{{l.local_code}}" data-family="{{l.dns_family}}"
+            aria-pressed="false" aria-label="Lọc VPS theo Local {{l.local_code}} · {{family_label}}"></button>
     <header>
       {{actual_flag(l.local_code, true)}}<b>{{l.local_code}}</b>
       <span class="locals-pill family-{{l.dns_family|lower}}">{{family_label}}</span>
@@ -62,7 +64,10 @@
 
 {% macro server_table(items, family_label, family) -%}
 <section class="locals-panel" data-family="{{family}}">
-  <h2>{{local_icon('layers')}}<span>{{family_label}}<small>Mỗi family có kho Local riêng; VPS IPv4 và IPv6 không cộng chung.</small></span></h2>
+  <div class="locals-panel-head">
+    <h2 tabindex="-1">{{local_icon('layers')}}<span>{{family_label}}<small>Mỗi family có kho Local riêng; VPS IPv4 và IPv6 không cộng chung.</small></span></h2>
+    <button class="locals-button locals-reset-filter" type="button" hidden>Hiển thị tất cả</button>
+  </div>
   <div class="locals-table-scroll" role="region" aria-label="{{family_label}}" tabindex="0">
     <table class="locals-table">
       <colgroup>
@@ -73,7 +78,7 @@
       <thead><tr><th scope="col">VPS</th><th scope="col">Local</th><th scope="col">Family</th><th scope="col">Group</th><th scope="col">IP</th><th scope="col">Trạng thái kho</th><th scope="col">Traffic RX+TX</th><th scope="col">Ngưỡng áp dụng</th><th scope="col">Tỉ lệ</th><th scope="col">Đổi Local</th></tr></thead>
       <tbody>
         {% for s in items %}
-        <tr class="local-vps-row" data-search="{{(s.name ~ ' ' ~ s.local_display ~ ' ' ~ (s.group_name or 'Default') ~ ' ' ~ s.dns_family_display)|lower}}">
+        <tr class="local-vps-row" data-local="{{((s.local_code or '')|trim|upper) or 'CHUA-XAC-DINH'}}" data-search="{{(s.name ~ ' ' ~ s.local_display ~ ' ' ~ (s.group_name or 'Default') ~ ' ' ~ s.dns_family_display)|lower}}">
           <td><b>{{s.name}}</b></td>
           <td>
             <span class="locals-location" title="Local phân bổ: {{s.local_display}}{% if s.local_source %} · {{s.local_source|upper}}{% endif %}">{{actual_flag(s.actual_location_code)}}<b>{{s.local_display}}</b></span>
@@ -97,6 +102,7 @@
           </td>
         </tr>
         {% else %}<tr><td colspan="10" class="locals-muted">Chưa có VPS {{family_label}}.</td></tr>{% endfor %}
+        {% if items %}<tr class="locals-no-matches" hidden><td colspan="10" class="locals-muted">Không có VPS phù hợp với bộ lọc hiện tại.</td></tr>{% endif %}
       </tbody>
     </table>
   </div>
@@ -138,4 +144,61 @@
   {% if servers_none %}{{server_table(servers_none,'VPS chưa phân loại DNS','NONE')}}{% endif %}
 </div>
 {% endblock %}
-{% block scripts %}<script>document.getElementById('localSearch')?.addEventListener('input',e=>{const q=e.target.value.toLowerCase().trim();document.querySelectorAll('.local-vps-row').forEach(r=>r.hidden=q&&!r.dataset.search.includes(q))});</script>{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const search = document.getElementById('localSearch');
+  const filters = [...document.querySelectorAll('.locals-page .locals-card-filter')];
+  const panels = [...document.querySelectorAll('.locals-page .locals-panel')].map(section => ({
+    section,
+    rows: [...section.querySelectorAll('.local-vps-row')],
+    reset: section.querySelector('.locals-reset-filter'),
+    empty: section.querySelector('.locals-no-matches'),
+  }));
+  let selected = null;
+
+  function render() {
+    const query = search.value.toLowerCase().trim();
+    for (const filter of filters) {
+      filter.setAttribute('aria-pressed', String(filter === selected));
+    }
+    for (const {section, rows, reset, empty} of panels) {
+      const matchesFamily = !selected || section.dataset.family === selected.dataset.family;
+      section.hidden = !matchesFamily;
+      reset.hidden = !selected || !matchesFamily;
+      let hasMatches = false;
+      for (const row of rows) {
+        const matchesLocal = !selected || row.dataset.local === selected.dataset.local;
+        const visible = matchesFamily && matchesLocal && row.dataset.search.includes(query);
+        row.hidden = !visible;
+        hasMatches ||= visible;
+      }
+      if (empty) empty.hidden = !selected || hasMatches;
+    }
+  }
+
+  for (const filter of filters) {
+    filter.addEventListener('click', () => {
+      selected = selected === filter ? null : filter;
+      render();
+      if (selected) {
+        const destination = panels.find(({section}) => !section.hidden);
+        destination?.section.scrollIntoView({
+          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+          block: 'start',
+        });
+      }
+    });
+  }
+  for (const {section, reset} of panels) {
+    reset.addEventListener('click', () => {
+      selected = null;
+      render();
+      section.querySelector('h2').focus();
+    });
+  }
+  search.addEventListener('input', render);
+  render();
+})();
+</script>
+{% endblock %}
