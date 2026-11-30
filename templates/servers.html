@@ -20,7 +20,8 @@
 {% endblock %}
 {% block content %}
 <link rel="stylesheet" href="{{ url_for('static', filename='vps-v83.css') }}">
-<!-- VPS banner derived from the v82-page-hero reference. -->
+<link rel="stylesheet" href="{{ url_for('static', filename='vps-v85.css') }}">
+<!-- Revision 2 replaces the v82-page-hero assets images/vps/vps-server-icon.webp and images/vps/vps-hero.webp. -->
 {% macro vps_icon(name) -%}
 <svg class="vps-icon" viewBox="0 0 24 24" aria-hidden="true">
   {% if name == 'server' %}<rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M6.5 7h.01m0 10h.01M11 7h6m-6 10h6"/>
@@ -34,17 +35,35 @@
   {% elif name == 'ram' %}<rect x="3" y="6" width="18" height="10" rx="2"/><path d="M7 10v2m5-2v2m5-2v2M7 16v3m5-3v3m5-3v3"/>
   {% elif name == 'ssd' %}<ellipse cx="12" cy="5.5" rx="7" ry="2.5"/><path d="M5 5.5v13c0 3.4 14 3.4 14 0v-13M5 12c0 3.4 14 3.4 14 0"/>
   {% elif name == 'globe' %}<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>
+  {% elif name == 'launch' %}<path d="M13 3h8v8m0-8-9 9m5 1v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h6"/>
+  {% elif name == 'play' %}<path d="m7 4 13 8-13 8z"/>
   {% elif name == 'more' %}<circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/>
   {% endif %}
 </svg>
 {%- endmacro %}
-<div class="vps-page">
-<section class="vps-hero" style="--banner:url('{{ url_for('static', filename='images/vps/vps-banner-bg.webp') }}')">
-  <img class="vps-hero-tile" src="{{ url_for('static', filename='images/vps/vps-server-icon.webp') }}" alt="">
-  <div class="vps-hero-copy"><b>RELAY MANAGER</b><h1>Quản lý VPS</h1><p>Thêm, quản lý và giám sát toàn bộ máy chủ VPS. Tự động cập nhật trạng thái từ Relay Agent.</p></div>
-  <img class="vps-hero-art" src="{{ url_for('static', filename='images/vps/vps-hero.webp') }}" alt="">
-</section>
-
+{% macro vps_art(name, class_name) -%}
+<img class="{{class_name}}" src="{{ url_for('static', filename='images/vps-v85/' ~ name ~ '.webp') }}" alt="">
+{%- endmacro %}
+{% macro vps_flag(code) -%}
+  {% set country = {'JP':'Nhật Bản', 'SG':'Singapore', 'VN':'Việt Nam', 'HK':'Hồng Kông'}.get(code) %}
+  {% if code == 'HK' %}
+    <svg class="vps-ip-flag" viewBox="0 0 30 20" role="img" aria-label="{{country}}">
+      <rect width="30" height="20" fill="#de2910"/>
+      {% for angle in [0,72,144,216,288] %}
+        <path fill="#fff" transform="rotate({{angle}} 15 10)" d="M15 10c-3.4-1.9-3.7-5.4-1-6.2 1.3-.4 2 .1 2.7.5-1.9.4-2.8 3.1-1.7 5.7z"/>
+      {% endfor %}
+    </svg>
+  {% elif country %}
+    <img class="vps-ip-flag" src="{{url_for('static', filename='images/vps-v85/flag-' ~ code|lower ~ '.webp')}}" alt="{{country}}" title="{{country}}">
+  {% endif %}
+{%- endmacro %}
+<div class="vps-page vps-v85">
+<section class="vps-hero">
+  {{vps_art('hero-server', 'vps-hero-art')}}
+  <div class="vps-hero-intro">
+    {{vps_art('hero-icon', 'vps-hero-tile')}}
+    <div class="vps-hero-copy"><b>RELAY MANAGER</b><h1>Quản lý VPS</h1><p>Thêm, quản lý và giám sát toàn bộ máy chủ VPS. Tự động cập nhật trạng thái từ Relay Agent.</p></div>
+  </div>
 
 <section class="vps-actions" aria-label="Thao tác VPS">
   <div class="vps-action-buttons">
@@ -53,7 +72,8 @@
     <a class="vps-tab" href="/remote-jobs">{{vps_icon('list')}} Job từ xa</a>
     <a class="vps-tab" href="/remote-installs">{{vps_icon('log')}} Log cài đặt</a>
   </div>
-  <span class="vps-total-count">{{servers|length}} VPS</span>
+  <span class="vps-total-count">{{vps_icon('server')}} Tổng: <b>{{servers|length}} VPS</b></span>
+</section>
 </section>
 
 <section class="panel page-panel mt vps-add-panel hidden" id="add-single">
@@ -119,10 +139,10 @@
 </section>
 
 <section class="vps-kpi-grid">
-  <article class="vps-kpi"><div><span>Tổng VPS</span><strong>{{servers|length}}</strong><small>Tất cả máy chủ</small></div><span class="kpi-icon total">{{vps_icon('server')}}</span></article>
-  <article class="vps-kpi"><div><span>Online</span><strong class="green">{{stat.online}}</strong><small>{% if servers|length %}{{'%.1f'|format(stat.online*100/(servers|length))}}%{% else %}0%{% endif %}</small></div><span class="kpi-icon online" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M2 12h4l2-6 4 12 2-6h8"/></svg></span></article>
-  <article class="vps-kpi"><div><span>Offline</span><strong class="red">{{stat.offline}}</strong><small>{% if servers|length %}{{'%.1f'|format(stat.offline*100/(servers|length))}}%{% else %}0%{% endif %}</small></div><span class="kpi-icon offline" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2v10M5.8 5.8a9 9 0 1 0 12.4 0"/></svg></span></article>
-  <article class="vps-kpi"><div><span>Bị chặn</span><strong class="orange">{{stat.blocked}}</strong><small>IP nội địa</small></div><span class="kpi-icon blocked" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m12 3 8 3v5c0 5-3.4 8.3-8 10-4.6-1.7-8-5-8-10V6l8-3Z"/><path d="m9.5 9.5 5 5m0-5-5 5"/></svg></span></article>
+  <article class="vps-kpi vps-kpi-total"><div><span>Tổng VPS</span><strong>{{servers|length}}</strong><small>Tất cả máy chủ</small></div>{{vps_art('total-icon','vps-kpi-icon')}}{{vps_art('total-art','vps-kpi-art')}}</article>
+  <article class="vps-kpi vps-kpi-online"><div><span>Online</span><strong class="green">{{stat.online}}</strong><small>{% if servers|length %}{{'%.1f'|format(stat.online*100/(servers|length))}}%{% else %}0%{% endif %} hoạt động</small></div>{{vps_art('online-icon','vps-kpi-icon')}}{{vps_art('online-art','vps-kpi-art')}}</article>
+  <article class="vps-kpi vps-kpi-offline"><div><span>Offline</span><strong class="red">{{stat.offline}}</strong><small>{% if servers|length %}{{'%.1f'|format(stat.offline*100/(servers|length))}}%{% else %}0%{% endif %} ngừng kết nối</small></div>{{vps_art('offline-icon','vps-kpi-icon')}}{{vps_art('offline-art','vps-kpi-art')}}</article>
+  <article class="vps-kpi vps-kpi-blocked"><div><span>Bị chặn</span><strong class="orange">{{stat.blocked}}</strong><small>IP nội địa / Chặn truy cập</small></div>{{vps_art('blocked-icon','vps-kpi-icon')}}{{vps_art('blocked-art','vps-kpi-art')}}</article>
 </section>
 
 <section class="vps-inventory" aria-label="Danh sách VPS">
@@ -136,7 +156,7 @@
         <option value="dns-off">Tạm gỡ DNS</option>
         <option value="dns-on">Bật lại DNS</option>
       </select>
-      <button type="button" id="mockBulkRun" class="mock-primary">Thực hiện</button>
+      <button type="button" id="mockBulkRun" class="mock-primary">{{vps_icon('play')}} Thực hiện</button>
       <span>Đã chọn: <b id="selectedVpsCount">0</b></span>
     </div>
     <div class="ops-search">
@@ -248,9 +268,10 @@
   <section class="vps-group-section" data-group-name="{{vg.name|lower}}">
     <div class="vps-group-heading">
       <div class="group-heading-title">
-        <span class="group-heading-icon">{{vps_icon('list')}}</span>
+        {{vps_art('list-icon','group-heading-icon')}}
         <div><h3>{% if vg.name == 'Default' %}Danh sách VPS ({{vg.name}}){% else %}{{vg.name}}{% endif %}</h3><span>Nhóm VPS riêng</span></div>
       </div>
+      <label class="vps-group-select"><input type="checkbox" class="select-group-vps" title="Chọn tất cả VPS đang hiển thị trong nhóm này"> Chọn nhóm</label>
       <b class="vps-group-count">{{vg.servers|length}} VPS</b>
     </div>
     <div class="vps-table-scroll" tabindex="0" role="region" aria-label="VPS nhóm {{vg.name}}">
@@ -261,7 +282,7 @@
 </colgroup>
 <thead>
   <tr>
-    <th class="select-col"><input type="checkbox" class="select-group-vps" title="Chọn tất cả VPS đang hiển thị trong nhóm này"></th>
+    <th class="select-col" aria-label="Chọn VPS"></th>
     <th>VPS</th>
     <th>IP / Dữ liệu</th>
     <th>Trạng thái</th>
@@ -280,7 +301,7 @@
   <td class="select-col" data-label=""><input class="vps-select" type="checkbox" value="{{s.id}}"></td>
 
   <td class="vps-summary-cell" data-label="VPS">
-    <span class="vps-row-server-icon">{{vps_icon('server')}}</span>
+    {{vps_art('row-server','vps-row-server-icon')}}
     <div class="vps-name-line"><i class="server-dot {{s.status|lower}}" aria-hidden="true"></i><b>{{s.name}}</b></div>
     <div class="vps-meta-line">
       <span class="group-static-badge">{{s.group_name or 'Default'}}</span>
@@ -289,11 +310,12 @@
   </td>
 
   <td class="ip-stack-cell" data-label="IP / Dữ liệu">
-    {% if s.current_ip %}<div class="ip-line"><span class="family-chip v4">IPv4</span><span class="mono-ip">{{s.current_ip}}</span><button type="button" class="ip-copy" data-copy-ip="{{s.current_ip}}" aria-label="Sao chép IPv4" title="Sao chép IPv4"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M5 16H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v1"/></svg></button></div>{% endif %}
-    {% if s.current_ipv6 %}<div class="ip-line"><span class="family-chip v6">IPv6</span><span class="mono-ip ipv6">{{s.current_ipv6}}</span><button type="button" class="ip-copy" data-copy-ip="{{s.current_ipv6}}" aria-label="Sao chép IPv6" title="Sao chép IPv6"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M5 16H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v1"/></svg></button></div>{% endif %}
+    {% set actual = (s.actual_location_code|default('', true))|trim|upper %}
+    {% if s.current_ip %}<div class="ip-line"><span class="family-chip v4">IPv4</span>{{vps_flag(actual)}}<span class="mono-ip">{{s.current_ip}}</span><button type="button" class="ip-copy" data-copy-ip="{{s.current_ip}}" aria-label="Sao chép IPv4" title="Sao chép IPv4"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M5 16H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v1"/></svg></button></div>{% endif %}
+    {% if s.current_ipv6 %}<div class="ip-line"><span class="family-chip v6">IPv6</span>{{vps_flag(actual)}}<span class="mono-ip ipv6">{{s.current_ipv6}}</span><button type="button" class="ip-copy" data-copy-ip="{{s.current_ipv6}}" aria-label="Sao chép IPv6" title="Sao chép IPv6"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M5 16H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v1"/></svg></button></div>{% endif %}
     {% if not s.current_ip and not s.current_ipv6 %}<span class="muted">Chưa có IP</span>{% endif %}
     <div class="traffic-line">
-      <span class="traffic-label">Dữ liệu:</span> {{ '%.2f'|format((s.traffic_month_bytes or 0)/1073741824) }} GB
+      {{vps_icon('ssd')}} <span class="traffic-label">Dữ liệu:</span> {{ '%.2f'|format((s.traffic_month_bytes or 0)/1073741824) }} GB
       {% if s.traffic_limit_override_gb %}<span> / {{s.traffic_limit_override_gb|round(1)}} GB</span>{% endif %}
       {% if s.rotation_selected %}<span class="slot-chip">DNS SLOT</span>{% endif %}
     </div>
@@ -395,6 +417,8 @@
   </td>
 
   <td class="manage-cell" data-label="Quản lý">
+    <div class="vps-row-tools">
+    <a class="vps-run-command" href="/run-command?server_id={{s.id}}" title="Chạy lệnh" aria-label="Chạy lệnh">{{vps_icon('launch')}}</a>
     <details class="row-manage">
       <summary class="manage-kebab" aria-label="Mở quản lý" title="Quản lý {{s.name}}">{{vps_icon('more')}}</summary>
       <div class="manage-panel">
@@ -440,7 +464,7 @@
           <div class="manage-title">Thao tác VPS</div>
           <div class="manage-actions">
             {% if s.can_install %}<button class="action-btn terminal" type="button" onclick="copyInstall(this,{{s.id}})" title="Sao chép lệnh Agent">⧉ Sao chép</button>{% endif %}
-            <a class="action-btn" href="/run-command?server_id={{s.id}}" title="Chạy lệnh">›_ Lệnh</a>
+            <a class="action-btn" href="/run-command?server_id={{s.id}}" title="Chạy lệnh">{{vps_icon('launch')}} Chạy lệnh</a>
             {% if s.manual_dns_disabled %}
               <form method="post" action="/servers/{{s.id}}/resume-dns" onsubmit="return confirm('Bật lại DNS cho VPS {{s.name}}?')"><button class="action-btn">DNS+</button></form>
             {% else %}
@@ -452,6 +476,7 @@
 
       </div>
     </details>
+    </div>
   </td>
 </tr>
 
