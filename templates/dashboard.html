@@ -1,6 +1,21 @@
 {% extends "base.html" %}
 {% block page_title %}Tổng quan{% endblock %}
 {% block content %}
+<style>
+  body.dark .main:has(> .page > .dashboard-v2) > .topbar {
+    /* Override the shared base template's important header colors. */
+    background: #152337 !important;
+    border-bottom-color: #304158 !important;
+
+    :is(.hamburger, .round-icon, .chev) { color: #d8e8ff; }
+    :is(.round-icon:hover, .avatar) {
+      background: #263b56;
+      border-color: #385376;
+      color: #e4efff;
+    }
+  }
+</style>
+<link rel="stylesheet" href="{{ url_for('static', filename='dashboard-dark-v88.css') }}">
 <div class="ops-dashboard dashboard-v2">
   <div class="ops-topline">
     <div><h2>Tổng quan hệ thống</h2><p>Kho VPS, Local và DNS Pool trên cùng một màn hình.</p></div>
