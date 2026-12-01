@@ -845,11 +845,26 @@ def ensure_schema():
     safe_add_column(conn, "servers", "ip_change_seen_ip", "ip_change_seen_ip TEXT")
     safe_add_column(conn, "servers", "ip_change_probe_ip", "ip_change_probe_ip TEXT")
     safe_add_column(conn, "servers", "ip_change_outbound_ip", "ip_change_outbound_ip TEXT")
+    safe_add_column(conn, "servers", "ip_change_ip_since", "ip_change_ip_since TEXT")
+    safe_add_column(conn, "servers", "ip_change_ipv4_confirmed_at", "ip_change_ipv4_confirmed_at TEXT")
+    safe_add_column(conn, "servers", "ip_change_auto_locked_until", "ip_change_auto_locked_until TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS ip_change_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER NOT NULL,
         mode TEXT NOT NULL, status TEXT NOT NULL, message TEXT,
         provider_job_id TEXT, idempotency_key TEXT, created_at TEXT NOT NULL)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ip_change_history_server ON ip_change_history(server_id,id DESC)")
+    safe_add_column(conn, "ip_change_history", "old_ipv4", "old_ipv4 TEXT")
+    safe_add_column(conn, "ip_change_history", "new_ipv4", "new_ipv4 TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ip_change_history_day ON ip_change_history(server_id,created_at)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS ip_change_attempts (
+        server_id INTEGER NOT NULL, idempotency_key TEXT NOT NULL, mode TEXT NOT NULL, granted_at TEXT NOT NULL,
+        PRIMARY KEY(server_id,idempotency_key))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ip_change_attempts_rolling ON ip_change_attempts(server_id,mode,granted_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ip_change_attempts_today ON ip_change_attempts(mode,granted_at)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS ip_change_mainland_evidence (
+        server_id INTEGER PRIMARY KEY, tested_ip TEXT NOT NULL, source_id TEXT NOT NULL,
+        observed_at TEXT NOT NULL, result TEXT NOT NULL)""")
+    safe_add_column(conn, "ip_change_mainland_evidence", "tested_port", "tested_port INTEGER")
 
     # Repair historical SSH-auth mismatches from older bulk-import builds.
     conn.execute("""
@@ -1192,6 +1207,7 @@ def ensure_schema():
             created_at TEXT NOT NULL
         )
     """)
+    ip_change_service.migrate_attempts(conn)
     conn.commit()
     conn.close()
 
@@ -7120,7 +7136,7 @@ IP_CHANGE_TASK_LABELS = {
     "RETRY_WAIT": "Đang chờ thử lại", "INVALID_TOKEN": "Token bị từ chối",
     "TOKEN_UNAVAILABLE": "Token không sử dụng được", "CANCELLED": "Đã hủy",
 }
-IP_CHANGE_TIMEZONE = timezone(timedelta(hours=7))
+IP_CHANGE_TIMEZONE = ip_change_service.VN_TZ
 
 
 def _ip_change_provider(value):
@@ -7144,8 +7160,17 @@ def _ip_change_api_state(row, now):
 @login_required
 def ip_change_page():
     now = datetime.now(timezone.utc)
+    today = now.astimezone(IP_CHANGE_TIMEZONE).date()
+    _, midnight = ip_change_service.vietnam_day_bounds(today)
+    probe = ip_change_mainland_probe()
     with closing(db()) as conn:
         rows = conn.execute("SELECT * FROM servers ORDER BY name COLLATE NOCASE, id").fetchall()
+        daily, recent = ip_change_service.auto_usage(conn, now)
+        recheck = set()
+        for row in rows:
+            lock = ip_change_service._parse(row["ip_change_auto_locked_until"])
+            if lock and now >= lock and ip_change_service._mainland_result(conn, row, probe, now, after=lock) == "UNKNOWN":
+                recheck.add(row["id"])
     servers = []
     counts = dict(total=len(rows), assigned=0, valid=0, error=0, expiring=0, auto=0)
     for row in rows:
@@ -7156,6 +7181,24 @@ def ip_change_page():
         counts["expiring"] += state == "expiring"
         counts["auto"] += bool(row["ip_change_auto_enabled"])
         task = row["ip_change_status"] or "IDLE"
+        lock_until = ip_change_service._parse(row["ip_change_auto_locked_until"])
+        wait_until = ip_change_service.request_wait_until(row)
+        locked = bool(lock_until and now < lock_until)
+        grants = recent.get(row["id"], [])
+        used = ip_change_service.AUTO_LIMIT if locked else min(len(grants), ip_change_service.AUTO_LIMIT)
+        remaining = ip_change_service.AUTO_LIMIT - used
+        if state == "unassigned":
+            quota_note = "Chưa gán API"
+        elif locked:
+            quota_note = "Đang khóa Auto"
+        elif wait_until and now < wait_until:
+            quota_note = "Chờ cooldown"
+        elif row["id"] in recheck:
+            quota_note = "Chờ kiểm tra lại IPv4"
+        elif used:
+            quota_note = f"Còn {remaining} lượt"
+        else:
+            quota_note = "Sẵn sàng" if probe else "Chờ probe đại lục"
         servers.append(dict(
             id=row["id"], name=row["name"] or f"VPS #{row['id']}", online=row["status"] == "ONLINE",
             ip=row["current_ip"] if ip_change_service._is_ipv4(row["current_ip"]) else "",
@@ -7168,11 +7211,16 @@ def ip_change_page():
             auto=bool(row["ip_change_auto_enabled"]),
             task_label=IP_CHANGE_TASK_LABELS.get(task, task), task_active=task in ip_change_service.ACTIVE_STATES,
             request_problem=ip_change_service.request_problem(row, now),
+            auto_used=used, auto_today=daily.get(row["id"], 0), auto_grant_expiries=grants,
+            auto_locked_until=lock_until.isoformat() if locked else "",
+            auto_wait_until=wait_until.isoformat() if wait_until and now < wait_until else "",
+            auto_quota_note=quota_note, auto_recheck=row["id"] in recheck,
         ))
     return Response(render_template(
         "ip_change.html", ip_servers=servers, counts=counts, api_labels=IP_CHANGE_API_LABELS,
         locals=sorted({server["local"] for server in servers if server["local"]}),
-        csrf=_ip_change_csrf_token(), today=now.astimezone(IP_CHANGE_TIMEZONE).date().isoformat(),
+        csrf=_ip_change_csrf_token(), today=today.isoformat(), auto_limit=ip_change_service.AUTO_LIMIT,
+        server_now=now.isoformat(), midnight=midnight.isoformat(), has_mainland_probe=bool(probe),
     ), headers={"Cache-Control": "no-store"}, mimetype="text/html")
 
 
@@ -7364,15 +7412,159 @@ def ip_change_request(server_id):
 @app.get("/servers/<int:server_id>/ip-change/history")
 @login_required
 def ip_change_history(server_id):
+    requested_day = request.args.get("day", "")
+    try:
+        day = date.fromisoformat(requested_day) if requested_day else datetime.now(IP_CHANGE_TIMEZONE).date()
+        if requested_day and requested_day != day.isoformat():
+            raise ValueError()
+        start, end = ip_change_service.vietnam_day_bounds(day)
+    except (ValueError, OverflowError):
+        abort(400)
+    bounds = (start.isoformat(), end.isoformat())
     with closing(db()) as conn:
         if conn.execute("SELECT 1 FROM servers WHERE id=?", (server_id,)).fetchone() is None:
             abort(404)
-        rows = conn.execute("""SELECT mode,status,message,created_at
-                               FROM ip_change_history WHERE server_id=? ORDER BY id DESC LIMIT 50""",
-                            (server_id,)).fetchall()
-    response = jsonify(ok=True, history=[dict(row) for row in rows])
+        scope = " AND created_at>=? AND created_at<?" if requested_day else ""
+        rows = conn.execute(f"""SELECT mode,status,message,created_at,old_ipv4,new_ipv4
+                                FROM ip_change_history WHERE server_id=?{scope} ORDER BY id DESC LIMIT 50""",
+                            (server_id, *bounds) if requested_day else (server_id,)).fetchall()
+        attempts = dict(conn.execute("""SELECT mode,COUNT(*) FROM ip_change_attempts
+            WHERE server_id=? AND granted_at>=? AND granted_at<? GROUP BY mode""", (server_id, *bounds)).fetchall())
+        verified = conn.execute("""SELECT COUNT(DISTINCT COALESCE(NULLIF(idempotency_key,''),'event:'||id))
+            FROM ip_change_history WHERE server_id=? AND status='VERIFIED' AND created_at>=? AND created_at<?""",
+                                (server_id, *bounds)).fetchone()[0]
+    response = jsonify(ok=True, history=[dict(row, status_label=IP_CHANGE_TASK_LABELS.get(row["status"], row["status"]))
+                                         for row in rows], day=day.isoformat(),
+                       stats=dict(auto=attempts.get("auto", 0), manual=attempts.get("manual", 0), verified=verified))
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+def ip_change_mainland_probe():
+    # Operator-provisioned address of a checker in mainland China. The legacy
+    # shared probe token and forwarded addresses never establish this identity.
+    try:
+        address = ipaddress.ip_address(os.environ.get("RELAY_IP_CHANGE_MAINLAND_PROBE_IP", ""))
+        if not address.is_global or address.is_multicast:
+            return None
+        token = read_secret(os.path.join(CONFIG_DIR, "ip-change-mainland-probe-token"))
+        try:
+            legacy_token = load_probe_token()
+        except (ValueError, OSError, RuntimeError):
+            legacy_token = ""
+        if hmac.compare_digest(token.encode(), legacy_token.encode()):
+            return None
+    except (ValueError, OSError, RuntimeError):
+        return None
+    identity = hashlib.sha256(f"{address}\0{token}".encode()).hexdigest()
+    return address, token, identity
+
+
+def _ip_change_connection_ip():
+    """Resolve the peer for IP Change only, with an opt-in authenticated edge."""
+    try:
+        peer = ipaddress.ip_address(request.remote_addr)
+        configured = os.environ.get("RELAY_IP_CHANGE_TRUSTED_PROXY_IP", "")
+        if configured and peer == ipaddress.ip_address(configured):
+            token = read_secret(os.path.join(CONFIG_DIR, "ip-change-proxy-token"))
+            supplied = request.headers.get("X-Relay-IP-Change-Proxy-Token", "")
+            if not hmac.compare_digest(token.encode(), supplied.encode()):
+                return None
+            peer = ipaddress.ip_address(request.headers.get("X-Relay-IP-Change-Peer", ""))
+        if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
+            peer = peer.ipv4_mapped
+        return peer if peer.is_global and not peer.is_multicast else None
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def _ip_change_authorized_probe():
+    probe = ip_change_mainland_probe()
+    supplied = get_bearer_token()
+    if (probe and supplied and hmac.compare_digest(supplied.encode(), probe[1].encode())
+            and _ip_change_connection_ip() == probe[0]):
+        return probe
+    return None
+
+
+def _ip_change_probe_ports(row, cfg):
+    manual = int(row["china_probe_port"] or 0)
+    if manual:
+        return [manual] if 1 <= manual <= 65535 else []
+    ports = parse_probe_ports(cfg.get("china_probe_auto_ports", "443,80,22"))
+    good = int(row["china_good_port"] or 0)
+    return list(dict.fromkeys(([good] if 1 <= good <= 65535 else []) + ports))
+
+
+@app.get("/api/v1/ip-change/mainland-targets")
+def ip_change_mainland_targets():
+    if not _ip_change_authorized_probe():
+        return jsonify(ok=False, error="unauthorized"), 401
+    cfg = load_settings()
+    now = datetime.now(timezone.utc)
+    targets = []
+    with closing(db()) as conn:
+        active = ",".join("?" for _ in ip_change_service.ACTIVE_STATES)
+        rows = conn.execute(f"""SELECT * FROM servers WHERE status='ONLINE' AND china_check_enabled=1
+            AND ((ip_change_auto_enabled=1 AND ip_change_provider<>'' AND ip_change_token_enc<>'')
+                OR (COALESCE(ip_change_mode,'auto')='auto'
+                AND ip_change_status IN ({active})))""", ip_change_service.ACTIVE_STATES).fetchall()
+        for row in rows:
+            if (ip_change_service.china_auto_enabled(row, cfg)
+                    and ip_change_service.confirmed_ipv4(conn, row, now)
+                    and china_family_enabled_for_server(row, "ipv4", cfg)):
+                ports = _ip_change_probe_ports(row, cfg)
+                if ports:
+                    targets.append(dict(server_uuid=row["server_uuid"], ipv4=row["current_ip"], ports=ports))
+    return jsonify(ok=True, targets=targets)
+
+
+@app.post("/api/v1/ip-change/mainland-report")
+def ip_change_mainland_report():
+    probe = _ip_change_authorized_probe()
+    if not probe:
+        return jsonify(ok=False, error="unauthorized"), 401
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error="invalid observation"), 400
+    ip, result, server_uuid = data.get("ipv4"), data.get("result"), data.get("server_uuid")
+    port = data.get("port")
+    try:
+        observed = datetime.fromisoformat(data.get("observed_at", ""))
+        if observed.utcoffset() is None or not isinstance(server_uuid, str) or not server_uuid:
+            raise ValueError()
+        observed = observed.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        return jsonify(ok=False, error="invalid observation"), 400
+    now = datetime.now(timezone.utc)
+    if (not isinstance(ip, str) or not ip_change_service._is_ipv4(ip)
+            or type(port) is not int or not 1 <= port <= 65535
+            or result not in ("OK", "BLOCKED", "UNKNOWN")
+            or not now - ip_change_service.PROBE_MAX_AGE <= observed <= now):
+        return jsonify(ok=False, error="invalid observation"), 400
+    # BLOCKED requires a healthy mainland control and verified reachability
+    # of this same literal IPv4 from a reference path outside mainland China.
+    if (data.get("method") != "tcp_ipv4" or data.get("mainland_control_ok") is not True
+            or (result == "BLOCKED" and data.get("reference_ipv4_ok") is not True)):
+        result = "UNKNOWN"
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM servers WHERE server_uuid=?", (server_uuid,)).fetchone()
+        since = ip_change_service._parse(row["ip_change_ip_since"]) if row else None
+        if (not since or row["current_ip"] != ip or observed < since
+                or not ip_change_service.confirmed_ipv4(conn, row, now)):
+            return jsonify(ok=False, error="IPv4 not current at observation"), 409
+        if port not in _ip_change_probe_ports(row, load_settings()):
+            return jsonify(ok=False, error="invalid observation port"), 400
+        conn.execute("""INSERT INTO ip_change_mainland_evidence
+            (server_id,tested_ip,source_id,observed_at,result,tested_port) VALUES (?,?,?,?,?,?)
+            ON CONFLICT(server_id) DO UPDATE SET tested_ip=excluded.tested_ip,source_id=excluded.source_id,
+            observed_at=excluded.observed_at,result=excluded.result,tested_port=excluded.tested_port
+            WHERE excluded.observed_at>ip_change_mainland_evidence.observed_at
+               OR (excluded.observed_at=ip_change_mainland_evidence.observed_at AND excluded.result='UNKNOWN')
+               OR excluded.source_id<>ip_change_mainland_evidence.source_id""",
+                     (row["id"], ip, probe[2], observed.isoformat(), result, port))
+    return jsonify(ok=True)
 
 
 @app.get("/api/v1/china-target/config")
@@ -7538,6 +7730,11 @@ def heartbeat():
     ipv6_changed = bool(current_ipv6 and current_ipv6 != str(previous_ipv6 or ""))
     server_id = row["id"]
     now = utcnow()
+    # This corroboration is specific to IP Change. Cached IPs may still be used
+    # by the legacy heartbeat, but an unmatched peer clears Auto's proof.
+    peer = _ip_change_connection_ip()
+    confirmed_ipv4_at = now if isinstance(peer, ipaddress.IPv4Address) and str(peer) == current_ip else None
+    confirm_cutoff = (datetime.fromisoformat(now) - ip_change_service.IPV4_CONFIRM_MAX_AGE).isoformat()
     # Monthly traffic is accumulated in DB and survives VPS reboot. Raw Linux
     # counters may reset after reboot; a lower raw value is treated as a new baseline.
     raw_traffic=data.get("traffic_raw_bytes")
@@ -7610,13 +7807,19 @@ def heartbeat():
     conn.execute("""
         UPDATE servers
         SET previous_ip = CASE WHEN current_ip IS NOT NULL AND current_ip != ? THEN current_ip ELSE previous_ip END,
+            ip_change_ip_since = CASE WHEN current_ip IS NOT ? OR ip_change_ip_since IS NULL
+                                      OR (? IS NOT NULL AND (ip_change_ipv4_confirmed_at IS NULL
+                                          OR ip_change_ipv4_confirmed_at < ?))
+                                      THEN ? ELSE ip_change_ip_since END,
+            ip_change_ipv4_confirmed_at = ?,
             current_ip = ?,
             previous_ipv6 = CASE WHEN ?<>'' AND current_ipv6 IS NOT NULL AND current_ipv6<>? THEN current_ipv6 ELSE previous_ipv6 END,
             current_ipv6 = CASE WHEN ?<>'' THEN ? ELSE current_ipv6 END,
             status = 'ONLINE', success_count = success_count + 1,
             fail_count = 0, last_seen = ?, updated_at = ?
         WHERE server_uuid = ?
-    """, (current_ip,current_ip,current_ipv6,current_ipv6,current_ipv6,current_ipv6,now,now,server_uuid))
+    """, (current_ip,current_ip,confirmed_ipv4_at,confirm_cutoff,now,confirmed_ipv4_at,current_ip,
+          current_ipv6,current_ipv6,current_ipv6,current_ipv6,now,now,server_uuid))
     # IP-scoped China results must never carry over to a different address.
     # Reset in the SAME heartbeat transaction as current_ip/current_ipv6 so the
     # DNS Pool controller cannot observe "new IP + old ALLOW" between commits.
@@ -7855,83 +8058,53 @@ def probe_install_script():
     except Exception:
         return Response("probe token missing", status=500, mimetype="text/plain")
 
+    from pathlib import Path
+
     panel_url = get_panel_url()
+    source = Path(__file__).with_name("china_probe.py").read_text(encoding="utf-8")
+    payload = f"MANAGER_URL = {panel_url.rstrip('/')!r}\nTOKEN = {token!r}\n{source}"
+    if request.args.get("upgrade") == "1":
+        script = f"""#!/bin/bash
+set -eu
+umask 077
+probe_dir=/opt/relay-china-probe
+test -f "$probe_dir/probe.py" || {{ echo "Existing relay-china-probe installation is required" >&2; exit 1; }}
+new_probe=$(mktemp "$probe_dir/.probe.py.XXXXXX")
+trap 'rm -f -- "$new_probe"' EXIT
+cat > "$new_probe" <<'RELAY_PROBE_PY'
+{payload}
+RELAY_PROBE_PY
+python3 - "$new_probe" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+compile(path.read_text(encoding="utf-8"), str(path), "exec")
+PY
+if [ ! -f "$probe_dir/probe.py.pre-ip-auto" ]; then
+    cp -p -- "$probe_dir/probe.py" "$probe_dir/probe.py.pre-ip-auto"
+fi
+chmod 700 "$new_probe"
+mv -f -- "$new_probe" "$probe_dir/probe.py"
+if [ ! -e "$probe_dir/ip-change-auto.json" ]; then
+    cat > "$probe_dir/ip-change-auto.json" <<'JSON'
+{{"token":"","mainland_control_ipv4":"","mainland_control_port":443,"reference_socks5_port":1080}}
+JSON
+fi
+echo "Probe source updated. Configure ip-change-auto.json before activating the optional Auto channel."
+"""
+        return Response(script, mimetype="text/plain; charset=utf-8", headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": 'attachment; filename="probe-ip-auto-upgrade.sh"',
+        })
+
     script = f"""#!/bin/bash
 set -e
-MANAGER_URL='{panel_url}'
-PROBE_TOKEN='{token}'
+umask 077
 mkdir -p /opt/relay-china-probe
 chmod 700 /opt/relay-china-probe
-cat > /opt/relay-china-probe/probe.py <<'PY'
-import json, socket, time, urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-MANAGER_URL = {panel_url!r}
-TOKEN = {token!r}
-
-def api(path, payload=None):
-    headers = {{"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}}
-    data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(MANAGER_URL + path, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read().decode())
-
-def tcp_check(ip, port, timeout=4):
-    start = time.time()
-    try:
-        with socket.create_connection((ip, int(port)), timeout=timeout):
-            return True, int((time.time() - start) * 1000), "tcp_ok"
-    except Exception as e:
-        return False, None, str(e)[:160]
-
-def check_target(target):
-    ip = target["ip"]
-    ports = target.get("ports") or []
-    mode = target.get("mode", "auto")
-    notes = []
-
-    for port in ports:
-        ok, latency, note = tcp_check(ip, port)
-        if ok:
-            return {{
-                "server_uuid": target["server_uuid"],
-                "reachable": True,
-                "latency_ms": latency,
-                "selected_port": int(port),
-                "no_port_confirmed": False,
-                "note": f"{{mode}} port {{port}} ok"
-            }}
-        notes.append(f"{{port}}:{{note}}")
-
-    return {{
-        "server_uuid": target["server_uuid"],
-        "reachable": False,
-        "latency_ms": None,
-        "selected_port": None,
-        "no_port_confirmed": True if mode == "auto" else False,
-        "note": ("; ".join(notes))[:280]
-    }}
-
-while True:
-    started = time.time()
-    try:
-        result = api("/api/v1/probe/targets")
-        if result.get("enabled"):
-            targets = result.get("targets", [])
-            with ThreadPoolExecutor(max_workers=min(20, max(1, len(targets)))) as pool:
-                futures = {{pool.submit(check_target, t): t for t in targets}}
-                for future in as_completed(futures):
-                    try:
-                        report = future.result()
-                        api("/api/v1/probe/report", report)
-                    except Exception:
-                        pass
-    except Exception:
-        pass
-
-    elapsed = time.time() - started
-    time.sleep(max(5, 30 - elapsed))
-PY
+cat > /opt/relay-china-probe/probe.py <<'RELAY_PROBE_PY'
+{payload}
+RELAY_PROBE_PY
 cat > /etc/systemd/system/relay-china-probe.service <<'EOF'
 [Unit]
 Description=Relay Manager China Probe
@@ -7947,11 +8120,13 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
+chmod 644 /etc/systemd/system/relay-china-probe.service
 systemctl daemon-reload
 systemctl enable --now relay-china-probe
 systemctl --no-pager --full status relay-china-probe | head -15
 """
-    return Response(script, mimetype="text/plain; charset=utf-8")
+    return Response(script, mimetype="text/plain; charset=utf-8", headers={"Cache-Control": "no-store"})
+
 
 @app.get("/api/v1/servers")
 def servers_api():

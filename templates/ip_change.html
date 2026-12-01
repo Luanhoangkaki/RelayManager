@@ -22,7 +22,8 @@
 {%- endmacro %}
 
 {% block content %}
-<div id="ip-api-page" class="ip-api-page">
+<div id="ip-api-page" class="ip-api-page" data-auto-limit="{{auto_limit}}" data-server-now="{{server_now}}"
+     data-midnight="{{midnight}}" data-mainland-probe="{{'yes' if has_mainland_probe else 'no'}}">
   <section class="ip-api-hero">
     <div class="ip-api-hero-copy">
       <img class="ip-api-hero-icon" src="{{url_for('static', filename='images/vps-v85/hero-icon.webp')}}" alt="">
@@ -91,12 +92,12 @@
     <div class="ip-api-table-wrap">
       <table class="ip-api-table">
         <colgroup><col class="pick"><col class="server"><col class="ipv4"><col class="prov"><col class="token">
-          <col class="state"><col class="expiry"><col class="auto"><col class="task"><col class="actions"></colgroup>
+          <col class="state"><col class="expiry"><col class="auto"><col class="auto-usage"><col class="task"><col class="actions"></colgroup>
         <thead><tr>
           <th scope="col"><input id="ip-api-pick-all" type="checkbox" aria-label="Chọn các VPS đang hiển thị"></th>
           <th scope="col">VPS</th><th scope="col">IPv4 hiện tại</th><th scope="col">Provider</th>
           <th scope="col">Token</th><th scope="col">Trạng thái API</th><th scope="col">Hạn dự kiến</th>
-          <th scope="col">Auto</th><th scope="col">Tác vụ</th><th scope="col">Thao tác</th>
+          <th scope="col">Auto</th><th scope="col" title="Giới hạn trong 24 giờ và thống kê hôm nay theo giờ Việt Nam">Lượt Auto</th><th scope="col">Tác vụ</th><th scope="col">Thao tác</th>
         </tr></thead>
         <tbody>
           {% for s in ip_servers %}
@@ -133,6 +134,23 @@
                 </button>
               </form>
             </td>
+            <td data-label="Lượt Auto">
+              <div class="ip-api-auto-usage" data-used="{{s.auto_used}}" data-today="{{s.auto_today}}"
+                   data-assigned="{{'no' if s.api_state == 'unassigned' else 'yes'}}"
+                   data-lock="{{s.auto_locked_until}}" data-wait="{{s.auto_wait_until}}"
+                   data-recheck="{{'yes' if s.auto_recheck else 'no'}}"
+                   data-expiries='{{s.auto_grant_expiries|tojson}}'>
+                <button type="button" class="ip-api-quota" data-open-history
+                        aria-label="Lịch sử lượt Auto của {{s.name}}" aria-expanded="false" aria-controls="ip-history-{{s.id}}">
+                  <span class="ip-api-segments" aria-hidden="true">
+                    {% for i in range(auto_limit) %}<span class="{{'filled' if i < s.auto_used else ''}}"></span>{% endfor %}
+                  </span>
+                  <b class="ip-api-auto-count">{{s.auto_used}}/{{auto_limit}}</b>
+                </button>
+                <small class="ip-api-auto-note" title="Auto cần báo cáo đáng tin cậy cho IPv4 hiện tại từ Trung Quốc đại lục.">{{s.auto_quota_note}}</small>
+                <small class="ip-api-auto-today">Hôm nay (VN) <b>{{s.auto_today}}</b></small>
+              </div>
+            </td>
             <td data-label="Tác vụ"><span class="ip-api-task {{'active' if s.task_active else ''}}">{{s.task_label}}</span></td>
             <td data-label="Thao tác">
               <div class="ip-api-row-actions">
@@ -145,10 +163,15 @@
             </td>
           </tr>
           <tr id="ip-history-{{s.id}}" class="ip-api-history-row" hidden>
-            <td colspan="10">
+            <td colspan="11">
               <details class="ip-api-history">
                 <summary>Lịch sử đổi IPv4 · {{s.name}}</summary>
-                <div class="ip-api-history-events" aria-live="polite"></div>
+                <div class="ip-api-history-controls">
+                  <label>Ngày (giờ VN) <input type="date" class="ip-api-history-date" max="{{today}}"></label>
+                  <button class="ip-api-button small" type="button" data-history-recent>Gần đây</button>
+                  <div class="ip-api-history-stats" aria-live="polite"></div>
+                </div>
+                <div class="ip-api-history-events" aria-label="Sự kiện đổi IPv4" aria-live="polite" tabindex="0"></div>
               </details>
             </td>
           </tr>

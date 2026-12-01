@@ -15,6 +15,18 @@
   const config = page.querySelector('#ip-api-config');
   const confirmation = page.querySelector('#ip-api-confirm');
   const rowLimit = 50;
+  const autoLimit = Number(page.dataset.autoLimit);
+  const serverStart = Date.parse(page.dataset.serverNow);
+  const midnight = Date.parse(page.dataset.midnight);
+  const clientStart = performance.now();
+  const historyRequests = new WeakMap();
+  const quotas = [...page.querySelectorAll('.ip-api-auto-usage')].map(cell => ({
+    cell, lock: Date.parse(cell.dataset.lock), wait: Date.parse(cell.dataset.wait),
+    expiries: JSON.parse(cell.dataset.expiries).map(Date.parse),
+    segments: [...cell.querySelectorAll('.ip-api-segments > span')],
+    count: cell.querySelector('.ip-api-auto-count'), note: cell.querySelector('.ip-api-auto-note'),
+    today: cell.querySelector('.ip-api-auto-today b'),
+  }));
 
   const checkedRows = () => rows.filter(row => !row.hidden && row.querySelector('.ip-api-pick').checked);
   const historyRow = row => row.nextElementSibling;
@@ -102,39 +114,93 @@
     dialog.showModal();
   }
 
-  async function loadHistory(row, events) {
+  function updateQuotas() {
+    const now = serverStart + performance.now() - clientStart;
+    for (const {cell, lock, wait, expiries, segments, count, note, today} of quotas) {
+      const locked = now < lock;
+      const used = locked ? autoLimit : Math.min(autoLimit, expiries.filter(expiry => expiry > now).length);
+      cell.dataset.used = used;
+      cell.toggleAttribute('data-locked', locked);
+      for (let i = 0; i < segments.length; i++) segments[i].classList.toggle('filled', i < used);
+      count.textContent = used + '/' + autoLimit;
+      today.textContent = now < midnight ? cell.dataset.today : '0';
+      if (cell.dataset.assigned === 'no') note.textContent = 'Chưa gán API';
+      else if (locked) {
+        const seconds = Math.ceil((lock - now) / 1000);
+        const h = Math.floor(seconds / 3600), m = Math.floor(seconds / 60) % 60, s = seconds % 60;
+        note.textContent = h ? `Chờ ${h}h ${m}m` : `Chờ ${m}m ${s}s`;
+        note.title = `Còn ${h}h ${m}m ${s}s · đến ` + new Date(lock).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh'});
+      } else if (now < wait) note.textContent = 'Chờ cooldown';
+      else if (Number.isFinite(lock) || cell.dataset.recheck === 'yes') note.textContent = 'Chờ kiểm tra lại IPv4';
+      else if (used) note.textContent = `Còn ${autoLimit - used} lượt`;
+      else note.textContent = page.dataset.mainlandProbe === 'yes' ? 'Sẵn sàng' : 'Chờ probe đại lục';
+      if (!locked) note.title = 'Auto cần báo cáo đáng tin cậy cho IPv4 hiện tại từ Trung Quốc đại lục.';
+    }
+  }
+
+  async function loadHistory(row, details) {
+    const events = details.querySelector('.ip-api-history-events');
+    const summary = details.querySelector('.ip-api-history-stats');
+    const filter = details.querySelector('.ip-api-history-date');
+    historyRequests.get(details)?.abort();
+    const controller = new AbortController();
+    historyRequests.set(details, controller);
+    const url = new URL(row.dataset.historyUrl, location.href);
+    if (filter.value) url.searchParams.set('day', filter.value);
+    summary.textContent = '';
     events.textContent = 'Đang tải lịch sử…';
     try {
-      const response = await fetch(row.dataset.historyUrl, {cache: 'no-store'});
+      const response = await fetch(url, {cache: 'no-store', signal: controller.signal});
       if (!response.ok) throw new Error('history unavailable');
-      const {history} = await response.json();
+      const {history, day, stats} = await response.json();
+      if (controller.signal.aborted) return;
+      const displayDay = day.split('-').reverse().join('/');
+      summary.textContent = `${displayDay} (VN) · Auto ${stats.auto} · Thủ công ${stats.manual} · IPv4 khả dụng ${stats.verified}`;
       events.textContent = history.length ? '' : 'Chưa có tác vụ đổi IPv4.';
       for (const task of history) {
         const entry = document.createElement('div');
         const time = document.createElement('time');
-        const message = document.createElement('span');
+        const message = document.createElement('div');
+        const result = document.createElement('strong');
         entry.className = 'ip-api-event';
         time.textContent = new Date(task.created_at).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh'});
-        message.textContent = ({auto: 'Auto', manual: 'Thủ công', poll: 'Kiểm tra'}[task.mode] || 'Tác vụ') + ' · ' + task.message;
+        result.className = 'ip-api-event-result';
+        result.textContent = ({auto: 'Auto', manual: 'Thủ công', poll: 'Kiểm tra'}[task.mode] || 'Tác vụ') + ' · ' + task.status_label;
+        message.append(result, document.createTextNode(task.message));
+        if (task.old_ipv4 || task.new_ipv4) {
+          const ips = document.createElement('small');
+          ips.className = 'ip-api-event-ips';
+          ips.textContent = [task.old_ipv4 && 'IP cũ ' + task.old_ipv4, task.new_ipv4 && 'IP mới ' + task.new_ipv4].filter(Boolean).join(' → ');
+          message.append(ips);
+        }
         entry.append(time, message);
         events.append(entry);
       }
-    } catch {
-      events.textContent = 'Không tải được lịch sử đổi IPv4.';
+    } catch (error) {
+      if (error.name !== 'AbortError') events.textContent = 'Không tải được lịch sử đổi IPv4.';
     }
   }
 
   for (const row of rows) {
     const details = historyRow(row).querySelector('details');
-    const button = row.querySelector('[data-history]');
-    button.addEventListener('click', () => {
+    const buttons = row.querySelectorAll('[data-history], [data-open-history]');
+    for (const button of buttons) button.addEventListener('click', () => {
       if (!details.open) historyRow(row).hidden = false;
       details.open = !details.open;
     });
     details.addEventListener('toggle', () => {
       historyRow(row).hidden = row.hidden || !details.open;
-      button.setAttribute('aria-expanded', String(details.open));
-      if (details.open && !row.hidden) loadHistory(row, details.querySelector('.ip-api-history-events'));
+      for (const button of buttons) button.setAttribute('aria-expanded', String(details.open));
+      if (details.open && !row.hidden) loadHistory(row, details);
+      else historyRequests.get(details)?.abort();
+    });
+    const date = details.querySelector('.ip-api-history-date');
+    date.addEventListener('change', () => {
+      if (date.validity.valid) loadHistory(row, details);
+    });
+    details.querySelector('[data-history-recent]').addEventListener('click', () => {
+      date.value = '';
+      loadHistory(row, details);
     });
     row.querySelector('[data-configure]').addEventListener('click', () => openRowDialog(config, row));
     row.querySelector('[data-change]').addEventListener('click', () => openRowDialog(confirmation, row));
@@ -163,6 +229,8 @@
   });
 
   applyFilters();
+  updateQuotas();
+  if (quotas.length) setInterval(updateQuotas, 1000);
   const focus = new URLSearchParams(location.search).get('server');
   const targeted = rows.find(row => row.dataset.server === focus);
   if (targeted) {
