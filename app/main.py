@@ -7433,9 +7433,10 @@ def ip_change_history(server_id):
         verified = conn.execute("""SELECT COUNT(DISTINCT COALESCE(NULLIF(idempotency_key,''),'event:'||id))
             FROM ip_change_history WHERE server_id=? AND status='VERIFIED' AND created_at>=? AND created_at<?""",
                                 (server_id, *bounds)).fetchone()[0]
+    auto_count = attempts.get("auto", 0) + attempts.get("auto_dns", 0)
     response = jsonify(ok=True, history=[dict(row, status_label=IP_CHANGE_TASK_LABELS.get(row["status"], row["status"]))
                                          for row in rows], day=day.isoformat(),
-                       stats=dict(auto=attempts.get("auto", 0), manual=attempts.get("manual", 0), verified=verified))
+                       stats=dict(auto=auto_count, manual=attempts.get("manual", 0), verified=verified))
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -7674,7 +7675,17 @@ def china_target_report():
                      f"{row['name']} {fam}: outbound {old_status} → {new_status}"+(f" ({target})" if target else ""),
                      "WARN" if new_status=="BLOCKED" else "INFO",row["id"])
         try:
-            if cloudflare_configured(cfg): sync_dns_for_server(row["id"],force=True)
+            # A replacement IPv4 is still under Auto verification for every
+            # non-OK result.  DNS Pool must keep its normal waiting/selection
+            # behavior; Auto never forces a DNS sync during this lifecycle.
+            defer_auto_dns = bool(
+                fresh
+                and str(fresh["ip_change_status"] or "") == "VERIFIED_PENDING_DNS"
+                and str(fresh["ip_change_mode"] or "") == "auto_dns"
+                and str(fresh["ip_change_seen_ip"] or "") == str(fresh["current_ip"] or "")
+            )
+            if cloudflare_configured(cfg) and not defer_auto_dns:
+                sync_dns_for_server(row["id"],force=True)
         except Exception as e:
             try: _set_group_dns_state(row["id"],"AAAA" if is_v6 else "A","ERROR",str(e))
             except Exception: pass
@@ -8039,7 +8050,13 @@ def probe_report():
             ip=row["current_ipv6"] if is_v6 else row["current_ip"]
             create_notification(f"{fam} bị chặn nội địa",f"{row['name']} ({ip}) bị China Probe đánh dấu BLOCKED","error")
         try:
-            if cloudflare_configured(cfg):
+            defer_auto_dns = bool(
+                fresh
+                and str(fresh["ip_change_status"] or "") == "VERIFIED_PENDING_DNS"
+                and str(fresh["ip_change_mode"] or "") == "auto_dns"
+                and str(fresh["ip_change_seen_ip"] or "") == str(fresh["current_ip"] or "")
+            )
+            if cloudflare_configured(cfg) and not defer_auto_dns:
                 sync_dns_for_server(sid,force=True)
         except Exception as e:
             try:

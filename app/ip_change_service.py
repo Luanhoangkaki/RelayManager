@@ -20,8 +20,10 @@ else:
 
 AUTO_INTERVAL = timedelta(hours=24)
 AUTO_LIMIT = 6
+AUTO_MAX_ACTIVE = 5
 COOLDOWN = timedelta(minutes=5)
 PROBE_MAX_AGE = timedelta(seconds=120)
+VERIFICATION_MAX_AGE = timedelta(minutes=10)
 IPV4_CONFIRM_MAX_AGE = timedelta(seconds=90)
 VN_TZ = timezone(timedelta(hours=7), name="Asia/Ho_Chi_Minh")
 ACTIVE_STATES = (
@@ -29,6 +31,7 @@ ACTIVE_STATES = (
     "NEEDS_VERIFICATION", "VERIFIED_PENDING_DNS",
 )
 OBSERVABLE_STATES = ACTIVE_STATES[1:]
+SLOT_STATES = ("SUBMITTING", "SUBMITTED", "POLLING", "REBOOTING", "VERIFIED_PENDING_DNS")
 PROVIDERS = ("lala.gg", "lala", "lala_lightsail")
 
 _worker_guard = Lock()
@@ -84,7 +87,7 @@ def auto_usage(conn, now):
     cutoff = now - AUTO_INTERVAL
     daily, recent = {}, {}
     for row in conn.execute("""SELECT server_id,granted_at FROM ip_change_attempts
-                                WHERE mode='auto' AND granted_at>=? ORDER BY granted_at""",
+                                WHERE mode IN ('auto','auto_dns') AND granted_at>=? ORDER BY granted_at""",
                             (min(start, cutoff).isoformat(),)):
         stamp, sid = _parse(row["granted_at"]), row["server_id"]
         if start <= stamp < end:
@@ -221,14 +224,35 @@ def _mainland_result(conn, row, probe, now, *, after=None, ports=None):
 
 
 def _auto_used(conn, server_id, now):
-    return conn.execute("""SELECT COUNT(*) FROM ip_change_attempts WHERE server_id=? AND mode='auto'
-        AND granted_at>? AND granted_at<=?""", (server_id, (now - AUTO_INTERVAL).isoformat(), now.isoformat())).fetchone()[0]
+    return conn.execute("""SELECT COUNT(*) FROM ip_change_attempts
+        WHERE server_id=? AND mode IN ('auto','auto_dns')
+          AND granted_at>? AND granted_at<=?""",
+        (server_id, (now - AUTO_INTERVAL).isoformat(), now.isoformat())).fetchone()[0]
+
+
+def _auto_mode(main, conn, row, cfg, probe, now):
+    """Return the eligible Auto source without changing DNS state.
+
+    ``auto`` is the existing dedicated Mainland Verification path.  ``auto_dns``
+    is an opt-in Auto trigger from the existing, current-IP-bound China checks.
+    The latter never pretends to be Mainland evidence and is reconciled through
+    the same legacy check after the replacement IP is reported.
+    """
+    after = max(filter(None, (_parse(row["ip_change_auto_locked_until"]),
+                              _parse(row["ip_change_last_request_at"]))), default=None)
+    if (probe and _mainland_result(
+            conn, row, probe, now, after=after,
+            ports=main._ip_change_probe_ports(row, cfg)) == "BLOCKED"):
+        return "auto"
+    if "BLOCKED" in _china_states(main, row, cfg, now):
+        return "auto_dns"
+    return None
 
 
 def _auto_allowed(main, conn, row, cfg, probe, now):
     last_seen = _parse(row["last_seen"])
     locked_until = _parse(row["ip_change_auto_locked_until"])
-    if (not probe or not row["ip_change_auto_enabled"] or row["status"] != "ONLINE"
+    if (not row["ip_change_auto_enabled"] or row["status"] != "ONLINE"
             or not row["agent_token_hash"] or last_seen is None
             or not timedelta(0) <= now - last_seen <= timedelta(seconds=main.OFFLINE_AFTER_SECONDS)
             or not china_auto_enabled(row, cfg)
@@ -237,8 +261,7 @@ def _auto_allowed(main, conn, row, cfg, probe, now):
         return False
     if not main.china_family_enabled_for_server(row, "ipv4", cfg):
         return False
-    after = max(filter(None, (locked_until, _parse(row["ip_change_last_request_at"]))), default=None)
-    if _mainland_result(conn, row, probe, now, after=after, ports=main._ip_change_probe_ports(row, cfg)) != "BLOCKED":
+    if _auto_mode(main, conn, row, cfg, probe, now) is None:
         return False
 
     # Compare with the existing quota policy without changing how DNS uses it.
@@ -261,6 +284,13 @@ def _token(main, row, now):
     return ""
 
 
+def _auto_active_count(conn):
+    marks = ",".join("?" for _ in SLOT_STATES)
+    return conn.execute(f"""SELECT COUNT(*) FROM servers
+        WHERE ip_change_mode IN ('auto','auto_dns')
+          AND ip_change_status IN ({marks})""", SLOT_STATES).fetchone()[0]
+
+
 def _claim(main, server_id):
     with closing(main.db()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -272,12 +302,21 @@ def _claim(main, server_id):
         auto = not (pending and row["ip_change_mode"] == "manual")
         if auto:
             candidate = dict(row, ip_change_status="IDLE") if pending else row
-            if not _auto_allowed(main, conn, candidate, main.load_settings(), main.ip_change_mainland_probe(), now):
+            cfg = main.load_settings()
+            probe = main.ip_change_mainland_probe()
+            if not _auto_allowed(main, conn, candidate, cfg, probe, now):
                 if pending:
                     _transition(conn, row, "CANCELLED", "Điều kiện tự động đổi IPv4 chưa đạt.", now)
                 return None
             if not pending or not row["ip_change_mode"]:
-                _queue(conn, row, "auto", now)
+                mode = _auto_mode(main, conn, candidate, cfg, probe, now)
+                if mode is None:
+                    if pending:
+                        _transition(conn, row, "CANCELLED", "Điều kiện tự động đổi IPv4 chưa đạt.", now)
+                    return None
+                if _auto_active_count(conn) >= AUTO_MAX_ACTIVE:
+                    return None
+                _queue(conn, row, mode, now)
                 row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
 
         token = _token(main, row, now)
@@ -291,7 +330,8 @@ def _claim(main, server_id):
         sixth = auto and _auto_used(conn, server_id, now) == AUTO_LIMIT - 1
         grant = conn.execute("""INSERT INTO ip_change_attempts VALUES (?,?,?,?)
                                 ON CONFLICT(server_id,idempotency_key) DO NOTHING""",
-                             (server_id, row["ip_change_idempotency_key"], "auto" if auto else "manual", now.isoformat()))
+                             (server_id, row["ip_change_idempotency_key"],
+                              row["ip_change_mode"] if auto else "manual", now.isoformat()))
         if grant.rowcount != 1:
             _transition(conn, row, "NEEDS_VERIFICATION", "Tác vụ đã được cấp quyền gửi trước đó.", now)
             return None
@@ -383,7 +423,7 @@ def _poll_one(main, row, now):
 
 
 def _verification_states(main, conn, row, cfg, probe, now):
-    if row["ip_change_mode"] == "manual":
+    if row["ip_change_mode"] in ("manual", "auto_dns"):
         return _china_states(main, row, cfg, now)
     if not china_auto_enabled(row, cfg) or not main.china_family_enabled_for_server(row, "ipv4", cfg):
         return []
@@ -402,6 +442,12 @@ def _reconcile(main, row, cfg, probe, now):
     if status != "VERIFIED_PENDING_DNS" and not row["ip_change_seen_ip"]:
         return False
     if status == "VERIFIED_PENDING_DNS" and row["ip_change_seen_ip"] == row["current_ip"]:
+        started = _parse(row["ip_change_last_request_at"])
+        if started and now - started > VERIFICATION_MAX_AGE:
+            _finish(main, row, status, "NEEDS_VERIFICATION",
+                    "Không nhận được kết quả kiểm tra IPv4 mới trong thời hạn xác minh.",
+                    job_id=job_id, error=True)
+            return True
         with closing(main.db()) as conn:
             states = _verification_states(main, conn, row, cfg, probe, now)
         if "BLOCKED" not in states and not (states and all(state == "OK" for state in states)):
@@ -444,7 +490,13 @@ def record_heartbeat(conn, server_id, current_ip):
 
 def _worker_cycle(main):
     now = datetime.now(timezone.utc)
+    cfg = main.load_settings()
     probe = main.ip_change_mainland_probe()
+    china_max_age = max(
+        PROBE_MAX_AGE,
+        timedelta(seconds=max(60, min(600, int(cfg.get("china_target_stale_seconds", 120) or 120))))
+    )
+    cutoff = (now - china_max_age).isoformat()
     with closing(main.db()) as conn:
         rows = conn.execute("""SELECT * FROM servers
             WHERE ip_change_status IN ('PENDING','SUBMITTING','SUBMITTED','POLLING',
@@ -453,26 +505,51 @@ def _worker_cycle(main):
                    SELECT 1 FROM ip_change_mainland_evidence e WHERE e.server_id=servers.id
                      AND e.tested_ip=servers.current_ip AND e.result='BLOCKED'
                      AND e.source_id=? AND e.observed_at>=?))
+               OR (ip_change_auto_enabled=1 AND ip_change_provider<>'' AND status='ONLINE'
+                   AND china_check_enabled=1 AND (
+                       (china_status='BLOCKED' AND ip_change_probe_ip=current_ip AND china_last_check>=?)
+                       OR (china_outbound_status='BLOCKED' AND ip_change_outbound_ip=current_ip
+                           AND china_outbound_last_check>=?)
+                   ))
             ORDER BY CASE ip_change_status WHEN 'PENDING' THEN 0 WHEN 'POLLING' THEN 1 ELSE 2 END,
                      ip_change_last_request_at, id""", (probe[2] if probe else None,
-                                                      (now - PROBE_MAX_AGE).isoformat())).fetchall()
+                                                      (now - PROBE_MAX_AGE).isoformat(),
+                                                      cutoff,
+                                                      cutoff)).fetchall()
     if not rows:
         return
-    cfg = main.load_settings()
+    claimed = []
+    with closing(main.db()) as conn:
+        active = _auto_active_count(conn)
+    slots = max(0, AUTO_MAX_ACTIVE - active)
     for row in rows:
         status = row["ip_change_status"]
         if status in OBSERVABLE_STATES and _reconcile(main, row, cfg, probe, now):
+            with closing(main.db()) as conn:
+                slots = max(0, AUTO_MAX_ACTIVE - _auto_active_count(conn))
             continue
         if status == "POLLING":
             retry_at = _parse(row["ip_change_retry_after"])
             if not retry_at or now >= retry_at:
                 _poll_one(main, row, now)
-                return
-        elif status == "PENDING" or status not in ACTIVE_STATES:
-            claimed = _claim(main, row["id"])
-            if claimed:
-                _submit(main, *claimed)
-                return
+                with closing(main.db()) as conn:
+                    slots = max(0, AUTO_MAX_ACTIVE - _auto_active_count(conn))
+                continue
+        elif (status == "PENDING" or status not in ACTIVE_STATES) and (status == "PENDING" or slots > 0):
+            item = _claim(main, row["id"])
+            if item:
+                claimed.append(item)
+                if item[0]["ip_change_mode"] in ("auto", "auto_dns"):
+                    slots -= 1
+                if slots <= 0:
+                    break
+    if claimed:
+        # Reserve up to five lifecycle slots, but serialize provider POSTs until
+        # lala.gg publishes a documented concurrency limit. Each reservation
+        # remains independently idempotent and enters its own verification path.
+        for item in claimed:
+            _submit(main, *item)
+        _wakeup.set()
 
 
 def _worker(main, lock_file):
