@@ -1,0 +1,222 @@
+{% extends "base.html" %}
+{% from "locals.html" import actual_flag %}
+{% block page_title %}Quản lý đổi IP API{% endblock %}
+{% block page_styles %}<link rel="stylesheet" href="{{url_for('static', filename='ip-api.css')}}">{% endblock %}
+{% block scripts %}<script src="{{url_for('static', filename='ip-api.js')}}" defer></script>{% endblock %}
+
+{% macro icon(name) -%}
+<svg class="ip-api-icon" viewBox="0 0 24 24" aria-hidden="true">
+  {% if name == 'plus' %}<path d="M12 5v14M5 12h14"/>
+  {% elif name == 'import' %}<path d="M12 3v12m-4-4 4 4 4-4M4 15v5h16v-5"/>
+  {% elif name == 'assign' %}<rect x="3" y="4" width="7" height="6" rx="1"/><rect x="14" y="14" width="7" height="6" rx="1"/><path d="M7 10v7h7"/>
+  {% elif name == 'search' %}<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>
+  {% elif name == 'edit' %}<path d="m13 6 5 5M4 20l4-1 12-12a2 2 0 0 0-3-3L5 16z"/>
+  {% elif name == 'swap' %}<path d="M4 8h15m-4-4 4 4-4 4m5 4H5m4-4-4 4 4 4"/>
+  {% elif name == 'refresh' %}<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a8 8 0 0 1 14 5M4 12a8 8 0 0 0 14 5"/>
+  {% elif name == 'history' %}<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>
+  {% elif name == 'info' %}<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>
+  {% elif name == 'close' %}<path d="m6 6 12 12M18 6 6 18"/>
+  {% elif name == 'server' %}<rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01M12 6.5h5M12 17.5h5"/>
+  {% endif %}
+</svg>
+{%- endmacro %}
+
+{% block content %}
+<div id="ip-api-page" class="ip-api-page">
+  <section class="ip-api-hero">
+    <div class="ip-api-hero-copy">
+      <img class="ip-api-hero-icon" src="{{url_for('static', filename='images/vps-v85/hero-icon.webp')}}" alt="">
+      <div>
+        <h2>Quản lý đổi IP API</h2>
+        <p>Phân bổ Token theo VPS, quản lý Auto và theo dõi tác vụ đổi IPv4.</p>
+      </div>
+    </div>
+    <img class="ip-api-hero-art" src="{{url_for('static', filename='images/ip-api/ipv4-swap.png')}}" alt="">
+  </section>
+
+  {% set kpis = [
+    ('total', 'Tổng VPS', 'vps-v85/total-icon.webp', 'blue'),
+    ('assigned', 'Đã gán API', 'ssh-keys/ssh-key-icon.webp', 'purple'),
+    ('valid', 'API hợp lệ', 'vps-v85/online-icon.webp', 'green'),
+    ('error', 'API lỗi', 'vps-v85/offline-icon.webp', 'red'),
+    ('expiring', 'Sắp hết hạn', 'vps-v85/blocked-icon.webp', 'orange'),
+    ('auto', 'Auto ON', 'vps-v85/list-icon.webp', 'cyan')
+  ] %}
+  <dl class="ip-api-kpis" aria-label="Thống kê API đổi IPv4">
+    {% for key, label, art, tone in kpis %}
+    <div class="ip-api-kpi" data-tone="{{tone}}">
+      <img src="{{url_for('static', filename='images/' ~ art)}}" alt="">
+      <div><dt>{{label}}</dt><dd data-kpi="{{key}}">{{counts[key]}}</dd></div>
+    </div>
+    {% endfor %}
+  </dl>
+
+  <section class="ip-api-controls" aria-label="Nhập và lọc API Token">
+    <div class="ip-api-toolbar">
+      <button type="button" class="ip-api-button primary" data-assign="single" {% if not ip_servers %}disabled{% endif %}>{{icon('plus')}} Thêm API Token</button>
+      <button type="button" class="ip-api-button" data-assign="bulk" {% if not ip_servers %}disabled{% endif %}>{{icon('import')}} Nhập hàng loạt</button>
+      <button type="button" class="ip-api-button" data-assign="selected" disabled>{{icon('assign')}} Phân bổ API</button>
+      <a class="ip-api-button refresh" href="{{url_for('ip_change_page')}}">{{icon('refresh')}} Làm mới</a>
+    </div>
+    <div class="ip-api-filters">
+      <label class="ip-api-search">
+        <span class="ip-api-sr">Tìm VPS, IPv4 hoặc Provider</span>{{icon('search')}}
+        <input id="ip-api-search" type="search" placeholder="Tìm VPS, IPv4 hoặc Provider…" autocomplete="off">
+      </label>
+      <label><span class="ip-api-sr">Local phân bổ</span>
+        <select id="ip-api-local"><option value="">Local · Tất cả</option>{% for local in locals %}<option value="{{local}}">{{local}}</option>{% endfor %}<option value="__none">Chưa phân Local</option></select>
+      </label>
+      <label><span class="ip-api-sr">Provider</span>
+        <select id="ip-api-provider"><option value="">Provider · Tất cả</option><option value="lala.gg">lala.gg</option><option value="__none">Chưa chọn provider</option></select>
+      </label>
+      <label><span class="ip-api-sr">Trạng thái API</span>
+        <select id="ip-api-state"><option value="">API · Tất cả</option>{% for state, label in api_labels.items() %}<option value="{{state}}">{{label}}</option>{% endfor %}</select>
+      </label>
+      <label><span class="ip-api-sr">Auto</span>
+        <select id="ip-api-auto"><option value="">Auto · Tất cả</option><option value="on">Auto ON</option><option value="off">Auto OFF</option></select>
+      </label>
+    </div>
+  </section>
+
+  <section class="ip-api-inventory" aria-labelledby="ip-api-table-title">
+    <div class="ip-api-table-head">
+      <div class="ip-api-table-title">{{icon('server')}}<h2 id="ip-api-table-title">API theo VPS</h2><span id="ip-api-count" aria-live="polite">{{counts.total}} VPS</span></div>
+      <form id="ip-api-bulk-auto" method="post" action="{{url_for('ip_change_auto')}}">
+        <input type="hidden" name="csrf_token" value="{{csrf}}">
+        <span id="ip-api-selection" aria-live="polite">0 VPS đã chọn</span>
+        <button class="ip-api-button small" name="auto" value="on" disabled>Bật Auto</button>
+        <button class="ip-api-button small" name="auto" value="off" disabled>Tắt Auto</button>
+      </form>
+    </div>
+    <div class="ip-api-table-wrap">
+      <table class="ip-api-table">
+        <colgroup><col class="pick"><col class="server"><col class="ipv4"><col class="prov"><col class="token">
+          <col class="state"><col class="expiry"><col class="auto"><col class="task"><col class="actions"></colgroup>
+        <thead><tr>
+          <th scope="col"><input id="ip-api-pick-all" type="checkbox" aria-label="Chọn các VPS đang hiển thị"></th>
+          <th scope="col">VPS</th><th scope="col">IPv4 hiện tại</th><th scope="col">Provider</th>
+          <th scope="col">Token</th><th scope="col">Trạng thái API</th><th scope="col">Hạn dự kiến</th>
+          <th scope="col">Auto</th><th scope="col">Tác vụ</th><th scope="col">Thao tác</th>
+        </tr></thead>
+        <tbody>
+          {% for s in ip_servers %}
+          <tr id="ip-vps-{{s.id}}" class="ip-api-row" tabindex="-1"
+              data-server="{{s.id}}" data-name="{{s.name}}" data-ip="{{s.ip}}" data-local="{{s.local or '__none'}}"
+              data-provider="{{s.provider}}" data-state="{{s.api_state}}" data-auto="{{'on' if s.auto else 'off'}}"
+              data-issued="{{s.issued_on}}" data-token-saved="{{'yes' if s.token_saved else 'no'}}"
+              data-config-url="{{url_for('ip_change_settings', server_id=s.id)}}"
+              data-change-url="{{url_for('ip_change_request', server_id=s.id)}}"
+              data-history-url="{{url_for('ip_change_history', server_id=s.id)}}">
+            <td><input class="ip-api-pick" type="checkbox" form="ip-api-bulk-auto" name="server_id" value="{{s.id}}" aria-label="Chọn {{s.name}}"></td>
+            <th scope="row" data-label="VPS">
+              <div class="ip-api-identity">
+                {% if s.actual in ('JP', 'SG', 'VN') %}
+                <img class="ip-api-flag" src="{{url_for('static', filename='images/vps-v85/flag-' ~ s.actual|lower ~ '.webp')}}"
+                     alt="Vị trí thực tế {{s.actual}}" title="Vị trí thực tế {{s.actual}}">
+                {% elif s.actual == 'HK' %}{{actual_flag(s.actual)}}
+                {% endif %}
+                <div><strong>{{s.name}}</strong><small><i class="{{'online' if s.online else ''}}"></i>{{'Online' if s.online else 'Offline'}}{% if s.local %} · Local {{s.local}}{% endif %}</small></div>
+              </div>
+            </th>
+            <td data-label="IPv4" class="ip-api-address">{{s.ip or '—'}}</td>
+            <td data-label="Provider">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}</td>
+            <td data-label="Token">{% if s.token_saved %}<span class="ip-api-masked" aria-label="Token đã lưu" title="Token đã lưu">••••••</span>{% else %}—{% endif %}</td>
+            <td data-label="Trạng thái API"><span class="ip-api-pill" data-state="{{s.api_state}}">{{api_labels[s.api_state]}}</span></td>
+            <td data-label="Hạn dự kiến" class="ip-api-expiry">{% if s.expiry %}{{s.expiry}}{% elif s.token_saved %}<span title="Cần xác nhận ngày tạo Token">Chưa rõ</span>{% else %}—{% endif %}</td>
+            <td data-label="Auto">
+              <form method="post" action="{{url_for('ip_change_auto')}}">
+                <input type="hidden" name="csrf_token" value="{{csrf}}"><input type="hidden" name="server_id" value="{{s.id}}">
+                <button type="submit" class="ip-api-toggle" name="auto" value="{{'off' if s.auto else 'on'}}"
+                        aria-pressed="{{'true' if s.auto else 'false'}}" aria-label="{{'Tắt' if s.auto else 'Bật'}} Auto cho {{s.name}}"
+                        {% if not s.auto and s.api_state == 'unassigned' %}disabled title="Cần phân bổ Token"{% endif %}>
+                  <span aria-hidden="true"></span>{{'ON' if s.auto else 'OFF'}}
+                </button>
+              </form>
+            </td>
+            <td data-label="Tác vụ"><span class="ip-api-task {{'active' if s.task_active else ''}}">{{s.task_label}}</span></td>
+            <td data-label="Thao tác">
+              <div class="ip-api-row-actions">
+                <button type="button" class="ip-api-icon-button" data-configure title="Cấu hình API" aria-label="Cấu hình API {{s.name}}">{{icon('edit')}}</button>
+                <button type="button" class="ip-api-icon-button" data-change title="{{s.request_problem or 'Đổi IPv4 thủ công'}}"
+                        aria-label="Đổi IPv4 thủ công {{s.name}}" {% if s.request_problem %}disabled{% endif %}>{{icon('swap')}}</button>
+                <button type="button" class="ip-api-icon-button" data-history title="Lịch sử đổi IPv4" aria-label="Lịch sử đổi IPv4 {{s.name}}"
+                        aria-expanded="false" aria-controls="ip-history-{{s.id}}">{{icon('history')}}</button>
+              </div>
+            </td>
+          </tr>
+          <tr id="ip-history-{{s.id}}" class="ip-api-history-row" hidden>
+            <td colspan="10">
+              <details class="ip-api-history">
+                <summary>Lịch sử đổi IPv4 · {{s.name}}</summary>
+                <div class="ip-api-history-events" aria-live="polite"></div>
+              </details>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p id="ip-api-empty" class="ip-api-empty" {% if ip_servers %}hidden{% endif %}>{{'Không tìm thấy VPS phù hợp.' if ip_servers else 'Chưa có VPS để phân bổ API.'}}</p>
+  </section>
+
+  <aside class="ip-api-verification">{{icon('info')}}<p>LaLa chưa có phương thức kiểm tra Token độc lập được xác minh. Trạng thái API dựa trên phản hồi của tác vụ đổi IPv4. Hạn 90 ngày là dự kiến và chỉ tính khi đã xác nhận ngày tạo Token.</p></aside>
+
+  <dialog class="ip-api-dialog" id="ip-api-config" aria-labelledby="ip-api-config-title">
+    <header><h2 id="ip-api-config-title">Cấu hình API</h2><button type="button" class="ip-api-icon-button" data-close aria-label="Đóng">{{icon('close')}}</button></header>
+    <form method="post">
+      <div class="ip-api-dialog-body">
+        <p class="ip-api-target" data-target></p>
+        <input type="hidden" name="csrf_token" value="{{csrf}}">
+        <label>Provider <select name="ip_change_provider"><option value="">Tắt provider</option><option value="lala.gg">lala.gg</option></select></label>
+        <label>API Token <input type="password" name="ip_change_token" autocomplete="new-password" maxlength="4096"></label>
+        <label>Ngày tạo Token đã xác nhận <input type="date" name="ip_change_token_issued_on" max="{{today}}"></label>
+        <small data-existing-date hidden></small>
+        <small>Chỉ nhập ngày tạo chính xác. Khi thay Token, ngày cũ được bỏ.</small>
+        <label class="ip-api-check" data-forget-date hidden><input type="checkbox" name="ip_change_forget_date" value="yes"> Bỏ ngày tạo đã lưu</label>
+        <label class="ip-api-check"><input type="checkbox" name="ip_change_auto_enabled"> Tự động đổi khi IPv4 bị chặn</label>
+      </div>
+      <footer><button type="button" class="ip-api-button" data-close>Hủy</button><button class="ip-api-button primary">Lưu cấu hình</button></footer>
+    </form>
+  </dialog>
+
+  <dialog class="ip-api-dialog wide" id="ip-api-assignment" aria-labelledby="ip-api-assignment-title">
+    <header><h2 id="ip-api-assignment-title">Phân bổ API</h2><button type="button" class="ip-api-icon-button" data-close aria-label="Đóng">{{icon('close')}}</button></header>
+    <form method="post" action="{{url_for('ip_change_assign')}}">
+      <div class="ip-api-dialog-body">
+        <p>Mỗi dòng gắn một Token với đúng VPS được cấp. Chỉ nhập ngày tạo đã xác nhận.</p>
+        <input type="hidden" name="csrf_token" value="{{csrf}}">
+        <label>Provider <select name="provider" required><option value="lala.gg">lala.gg</option></select></label>
+        <div id="ip-api-assignment-rows"></div>
+        <button id="ip-api-add-row" type="button" class="ip-api-button">{{icon('plus')}} Thêm dòng</button>
+        <label class="ip-api-check"><input type="checkbox" name="replace_existing" value="yes"> Thay Token đã lưu trên các VPS được chọn</label>
+      </div>
+      <footer><button type="button" class="ip-api-button" data-close>Hủy</button><button class="ip-api-button primary">Lưu API Token</button></footer>
+    </form>
+  </dialog>
+
+  <template id="ip-api-assignment-template">
+    <div class="ip-api-assignment-row">
+      <label>VPS <select name="server_id" required>
+        <option value="">Chọn VPS</option>
+        {% for s in ip_servers %}<option value="{{s.id}}">{{s.name}} · #{{s.id}}{% if s.ip %} · {{s.ip}}{% endif %}</option>{% endfor %}
+      </select></label>
+      <label>API Token <input type="password" name="token" autocomplete="new-password" maxlength="4096" required></label>
+      <label>Ngày tạo Token <input type="date" name="issued_on" max="{{today}}"></label>
+      <button type="button" class="ip-api-icon-button" data-remove-row aria-label="Xóa dòng">{{icon('close')}}</button>
+    </div>
+  </template>
+
+  <dialog class="ip-api-dialog" id="ip-api-confirm" aria-labelledby="ip-api-confirm-title">
+    <header><h2 id="ip-api-confirm-title">Xác nhận đổi IPv4</h2><button type="button" class="ip-api-icon-button" data-close aria-label="Đóng">{{icon('close')}}</button></header>
+    <form method="post">
+      <div class="ip-api-dialog-body">
+        <input type="hidden" name="csrf_token" value="{{csrf}}">
+        <p class="ip-api-target" data-target></p>
+        <p class="ip-api-downtime">lala.gg sẽ tắt và bật lại VPS để đổi IPv4. Kết nối có thể gián đoạn trong quá trình này.</p>
+        <label class="ip-api-check"><input type="checkbox" name="confirm_downtime" value="yes" required> Tôi xác nhận downtime của VPS này.</label>
+      </div>
+      <footer><button type="button" class="ip-api-button" data-close>Hủy</button><button class="ip-api-button danger">Gửi yêu cầu đổi IPv4</button></footer>
+    </form>
+  </dialog>
+</div>
+{% endblock %}

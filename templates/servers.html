@@ -370,6 +370,12 @@
         <option value="22" {% if s.china_probe_port==22 %}selected{% endif %}>22</option>
       </select>
     </form>
+    {% if s.ip_change_api_status %}
+    <a class="vps-ip-api-link" href="/ip-change?server={{s.id}}#ip-vps-{{s.id}}" aria-label="Đổi IP API · {{s.name}} · {{s.ip_change_api_label}} · Auto {{'ON' if s.ip_change_auto_enabled else 'OFF'}}">
+      <span data-api-state="{{s.ip_change_api_status}}">{{s.ip_change_api_label}}</span>
+      <span>Auto {{'ON' if s.ip_change_auto_enabled else 'OFF'}}</span>
+    </a>
+    {% endif %}
   </td>
 
   <td class="resource-cell" data-label="Tài nguyên">
@@ -493,62 +499,6 @@
           </div>
         </div>
 
-        {% if s.ip_change_csrf %}
-        <section class="manage-section ip-change-section" aria-label="Đổi IPv4" data-ip-change="{{s.id}}">
-          <div class="ip-change-heading">
-            <h3 class="manage-title">Đổi IPv4</h3>
-            <span class="ip-change-pill">Auto {{'ON' if s.ip_change_auto_enabled else 'OFF'}}</span>
-          </div>
-          <form method="post" action="{{ url_for('ip_change_settings', server_id=s.id) }}" class="ip-change-form">
-            <input type="hidden" name="csrf_token" value="{{s.ip_change_csrf}}">
-            <label>Provider
-              <select name="ip_change_provider">
-                <option value="" {% if not s.ip_change_provider %}selected{% endif %}>Tắt provider</option>
-                <option value="lala.gg" {% if s.ip_change_provider in ['lala.gg','lala','lala_lightsail'] %}selected{% endif %}>lala.gg</option>
-              </select>
-            </label>
-            <label>API Token
-              <input type="password" name="ip_change_token" autocomplete="new-password"
-                     maxlength="4096" placeholder="{{'Đã lưu · nhập để thay' if s.ip_change_token_saved else 'Nhập API Token'}}">
-            </label>
-            {% if s.ip_change_token_expiry_display %}
-              <small class="ip-change-expiry">Hạn Token theo panel · {{s.ip_change_token_expiry_display}} (VN)</small>
-            {% endif %}
-            <label class="ip-change-auto">
-              <input type="checkbox" name="ip_change_auto_enabled" {% if s.ip_change_auto_enabled %}checked{% endif %}>
-              Tự động khi IPv4 bị chặn
-            </label>
-            <button class="outline-small" type="submit">Lưu cấu hình</button>
-          </form>
-          {% set task_messages = {
-              'IDLE': 'Chưa có tác vụ', 'PENDING': 'Đang xếp hàng', 'SUBMITTING': 'Đang gửi yêu cầu',
-              'POLLING': 'Đã có Job ID', 'NEEDS_VERIFICATION': 'Chờ heartbeat xác minh IPv4',
-              'VERIFIED_PENDING_DNS': 'IPv4 mới · chờ kiểm tra kết nối', 'VERIFIED': 'Đã xác minh kết nối',
-              'NEW_IP_BLOCKED': 'IPv4 mới vẫn bị chặn', 'RETRY_WAIT': 'Đang chờ thử lại',
-              'INVALID_TOKEN': 'Token bị từ chối', 'TOKEN_UNAVAILABLE': 'Token không sử dụng được',
-              'CANCELLED': 'Đã hủy yêu cầu'
-          } %}
-          {% set task_status = s.ip_change_status or 'IDLE' %}
-          <div class="ip-change-status">
-            <span class="ip-change-pill" data-status="{{task_status}}">{{task_messages.get(task_status, task_status)}}</span>
-          </div>
-          {% if s.ip_change_last_error %}<small class="ip-change-note">{{s.ip_change_last_error}}</small>{% endif %}
-          {% if s.ip_change_unavailable %}<small class="ip-change-note">{{s.ip_change_unavailable}}</small>{% endif %}
-          <form method="post" action="{{ url_for('ip_change_request', server_id=s.id) }}"
-                onsubmit="return confirm('lala.gg sẽ tắt và bật lại VPS để đổi IPv4. Tiếp tục?')">
-            <input type="hidden" name="csrf_token" value="{{s.ip_change_csrf}}">
-            <input type="hidden" name="confirm_downtime" value="yes">
-            <button class="action-btn ip-change-button" type="submit" {% if s.ip_change_unavailable or not s.ip_change_provider %}disabled{% endif %}>
-              Đổi IPv4 thủ công
-            </button>
-          </form>
-          <details class="ip-change-history" data-url="{{ url_for('ip_change_history', server_id=s.id) }}">
-            <summary>Lịch sử đổi IPv4</summary>
-            <div class="ip-change-history-results" aria-live="polite"></div>
-          </details>
-        </section>
-        {% endif %}
-
       </div>
     </details>
     </div>
@@ -591,39 +541,6 @@ document.addEventListener('DOMContentLoaded',function(){
   const copy=async text=>{if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(text);return true}catch(e){}}const t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}t.remove();return ok};
   document.addEventListener('click',async e=>{const b=e.target.closest?.('.ip-copy');if(!b)return;const ok=await copy(b.dataset.copyIp||'');b.classList.toggle('is-copied',ok);setTimeout(()=>b.classList.remove('is-copied'),900)},true);
 })();
-
-document.addEventListener('DOMContentLoaded', () => {
-  const selected = new URLSearchParams(location.search).get('ip_change');
-  for (const section of document.querySelectorAll('.ip-change-section')) {
-    if (section.dataset.ipChange === selected) {
-      section.closest('.row-manage').open = true;
-      section.scrollIntoView({block: 'nearest'});
-    }
-    const history = section.querySelector('.ip-change-history');
-    const results = history.querySelector('.ip-change-history-results');
-    history.addEventListener('toggle', async () => {
-      if (!history.open) return;
-      results.textContent = 'Đang tải lịch sử…';
-      try {
-        const response = await fetch(history.dataset.url, {cache: 'no-store'});
-        if (!response.ok) throw new Error('history request failed');
-        const data = await response.json();
-        results.textContent = data.history.length ? '' : 'Chưa có tác vụ đổi IPv4.';
-        for (const task of data.history) {
-          const entry = document.createElement('div');
-          const time = document.createElement('time');
-          const message = document.createElement('div');
-          time.textContent = new Date(task.created_at).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh'});
-          message.textContent = ({auto: 'Auto', manual: 'Thủ công', poll: 'Kiểm tra'}[task.mode] || 'Tác vụ') + ' · ' + task.message;
-          entry.append(time, message);
-          results.append(entry);
-        }
-      } catch {
-        results.textContent = 'Không tải được lịch sử đổi IPv4.';
-      }
-    });
-  }
-});
 
 async function copyInstall(btn,id){
   const r=await fetch(`/servers/${id}/install-command`,{cache:'no-store'});

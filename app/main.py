@@ -25,7 +25,7 @@ except ImportError:
     import ip_change_service
 import shutil
 import re
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, time as datetime_time, timezone, timedelta
 
 try:
     from app.system_resources import snapshot as web_panel_resource_snapshot
@@ -830,6 +830,8 @@ def ensure_schema():
     safe_add_column(conn, "servers", "ip_change_token_created_at", "ip_change_token_created_at TEXT")
     safe_add_column(conn, "servers", "ip_change_token_expires_at", "ip_change_token_expires_at TEXT")
     safe_add_column(conn, "servers", "ip_change_token_rejected", "ip_change_token_rejected INTEGER DEFAULT 0")
+    safe_add_column(conn, "servers", "ip_change_token_issued_on", "ip_change_token_issued_on TEXT")
+    safe_add_column(conn, "servers", "ip_change_token_verified_at", "ip_change_token_verified_at TEXT")
     safe_add_column(conn, "servers", "ip_change_auto_enabled", "ip_change_auto_enabled INTEGER DEFAULT 0")
     safe_add_column(conn, "servers", "ip_change_status", "ip_change_status TEXT DEFAULT 'IDLE'")
     safe_add_column(conn, "servers", "ip_change_provider_job_id", "ip_change_provider_job_id TEXT")
@@ -4153,10 +4155,9 @@ def servers_page():
         item["latest_install_log"] = latest_install_logs.get(row["id"])
         item["active_job"] = active_jobs.get(row["id"])
         item["latest_job"] = latest_jobs.get(row["id"])
-        item["ip_change_token_saved"] = bool(item.pop("ip_change_token_enc"))
-        item["ip_change_csrf"] = _ip_change_csrf_token()
-        item["ip_change_unavailable"] = ip_change_service.request_problem(row, datetime.now(timezone.utc))
-        item["ip_change_token_expiry_display"] = _ip_change_expiry_display(row["ip_change_token_expires_at"])
+        item.pop("ip_change_token_enc")
+        item["ip_change_api_status"] = _ip_change_api_state(row, datetime.now(timezone.utc))[0]
+        item["ip_change_api_label"] = IP_CHANGE_API_LABELS[item["ip_change_api_status"]]
         servers.append(item)
     # V8.9.9.59: presentation-only grouping. Each VPS Group gets its own table.
     # Membership remains sourced from servers.group_name; no DNS/Controller logic changes.
@@ -7103,11 +7104,153 @@ def _ip_change_csrf_ok():
     return bool(expected and hmac.compare_digest(expected.encode(), request.form.get("csrf_token", "").encode()))
 
 
-def _ip_change_expiry_display(value):
-    try:
-        return datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
-    except (TypeError, ValueError):
-        return ""
+IP_CHANGE_API_LABELS = {
+    "unassigned": "Chưa gán API",
+    "unverified": "Chưa xác minh",
+    "valid": "API hợp lệ",
+    "error": "API lỗi",
+    "expiring": "Sắp hết hạn",
+    "expired": "Hết hạn dự kiến",
+}
+IP_CHANGE_TASK_LABELS = {
+    "IDLE": "Chưa có tác vụ", "PENDING": "Đang xếp hàng", "SUBMITTING": "Đang gửi yêu cầu",
+    "SUBMITTED": "Đã gửi yêu cầu", "POLLING": "Đã có Job ID", "REBOOTING": "Đang khởi động lại",
+    "NEEDS_VERIFICATION": "Chờ xác minh IPv4", "VERIFIED_PENDING_DNS": "Chờ kiểm tra kết nối",
+    "VERIFIED": "Đã xác minh IPv4", "NEW_IP_BLOCKED": "IPv4 mới bị chặn",
+    "RETRY_WAIT": "Đang chờ thử lại", "INVALID_TOKEN": "Token bị từ chối",
+    "TOKEN_UNAVAILABLE": "Token không sử dụng được", "CANCELLED": "Đã hủy",
+}
+IP_CHANGE_TIMEZONE = timezone(timedelta(hours=7))
+
+
+def _ip_change_provider(value):
+    return "lala.gg" if value in ip_change_service.PROVIDERS else ""
+
+
+def _ip_change_api_state(row, now):
+    if not _ip_change_provider(row["ip_change_provider"]) or not row["ip_change_token_enc"]:
+        return "unassigned", None
+    expiry = ip_change_service.token_expiry(row)
+    if row["ip_change_token_rejected"] or row["ip_change_status"] in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE"):
+        return "error", expiry
+    if expiry and now >= expiry:
+        return "expired", expiry
+    if expiry and expiry - now <= timedelta(days=7):
+        return "expiring", expiry
+    return ("valid" if row["ip_change_token_verified_at"] else "unverified"), expiry
+
+
+@app.get("/ip-change")
+@login_required
+def ip_change_page():
+    now = datetime.now(timezone.utc)
+    with closing(db()) as conn:
+        rows = conn.execute("SELECT * FROM servers ORDER BY name COLLATE NOCASE, id").fetchall()
+    servers = []
+    counts = dict(total=len(rows), assigned=0, valid=0, error=0, expiring=0, auto=0)
+    for row in rows:
+        state, expiry = _ip_change_api_state(row, now)
+        counts["assigned"] += state != "unassigned"
+        counts["valid"] += state == "valid"
+        counts["error"] += state == "error"
+        counts["expiring"] += state == "expiring"
+        counts["auto"] += bool(row["ip_change_auto_enabled"])
+        task = row["ip_change_status"] or "IDLE"
+        servers.append(dict(
+            id=row["id"], name=row["name"] or f"VPS #{row['id']}", online=row["status"] == "ONLINE",
+            ip=row["current_ip"] if ip_change_service._is_ipv4(row["current_ip"]) else "",
+            local=(row["local_code"] or "").strip().upper(),
+            actual=(row["actual_location_code"] or "").strip().upper(),
+            provider=_ip_change_provider(row["ip_change_provider"]),
+            token_saved=bool(row["ip_change_token_enc"]), api_state=state,
+            issued_on=row["ip_change_token_issued_on"] or "",
+            expiry=expiry.astimezone(IP_CHANGE_TIMEZONE).strftime("%d/%m/%Y") if expiry else "",
+            auto=bool(row["ip_change_auto_enabled"]),
+            task_label=IP_CHANGE_TASK_LABELS.get(task, task), task_active=task in ip_change_service.ACTIVE_STATES,
+            request_problem=ip_change_service.request_problem(row, now),
+        ))
+    return Response(render_template(
+        "ip_change.html", ip_servers=servers, counts=counts, api_labels=IP_CHANGE_API_LABELS,
+        locals=sorted({server["local"] for server in servers if server["local"]}),
+        csrf=_ip_change_csrf_token(), today=now.astimezone(IP_CHANGE_TIMEZONE).date().isoformat(),
+    ), headers={"Cache-Control": "no-store"}, mimetype="text/html")
+
+
+def _ip_change_validate(token, issued_on):
+    if len(token) > 4096 or any(not 33 <= ord(char) <= 126 for char in token):
+        raise ValueError("API Token có định dạng không hợp lệ.")
+    if issued_on:
+        try:
+            issued = date.fromisoformat(issued_on)
+            if issued.isoformat() != issued_on or issued > datetime.now(IP_CHANGE_TIMEZONE).date():
+                raise ValueError()
+        except ValueError:
+            raise ValueError("Ngày tạo Token phải là ngày hợp lệ và không ở tương lai.") from None
+
+
+def _ip_change_ids(values, *, limit=50):
+    if (not values or len(values) > limit
+            or any(not value.isascii() or not value.isdecimal() or len(value) > 18 for value in values)):
+        raise ValueError(f"Chọn từ 1 đến {limit} VPS hợp lệ.")
+    ids = [int(value) for value in values]
+    if 0 in ids or len(ids) != len(set(ids)):
+        raise ValueError("Chọn mỗi VPS đúng một lần.")
+    return ids
+
+
+def _ip_change_rows(conn, ids):
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(f"SELECT * FROM servers WHERE id IN ({placeholders})", ids).fetchall()
+    if len(rows) != len(ids):
+        raise ValueError("Một hoặc nhiều VPS không còn tồn tại.")
+    return {row["id"]: row for row in rows}
+
+
+def _ip_change_assert_token_owners(conn, assignments):
+    if not assignments:
+        return
+    owners = dict(assignments)
+    if len(owners) != len(assignments):
+        raise ValueError("Mỗi VPS phải dùng một API Token riêng.")
+    for row in conn.execute("SELECT id,ip_change_token_enc FROM servers WHERE ip_change_token_enc<>''"):
+        token = decrypt_text(row["ip_change_token_enc"])
+        if token and token in owners and owners[token] != row["id"]:
+            raise ValueError("Một API Token đã được lưu cho VPS khác.")
+
+
+def _ip_change_save(conn, row, provider, token, issued_on, auto):
+    current_cipher = row["ip_change_token_enc"]
+    replace_token = bool(token and token != decrypt_text(current_cipher))
+    changing_provider = provider != _ip_change_provider(row["ip_change_provider"])
+    if (replace_token or changing_provider) and row["ip_change_status"] in ("PENDING", "SUBMITTING"):
+        raise ValueError("Hãy chờ gửi xong yêu cầu trước khi thay đổi provider hoặc Token.")
+    if issued_on and not (current_cipher or token):
+        raise ValueError("Cần lưu API Token trước khi xác nhận ngày tạo.")
+    if auto and (not provider or not (current_cipher or token)):
+        raise ValueError("Cần phân bổ API Token trước khi bật Auto.")
+
+    issued = row["ip_change_token_issued_on"]
+    created = row["ip_change_token_created_at"]
+    expires = row["ip_change_token_expires_at"]
+    if replace_token or (issued_on is not None and (issued_on or None) != issued):
+        issued = issued_on or None
+        created = expires = None
+        if issued:
+            stamp = datetime.combine(date.fromisoformat(issued), datetime_time.min, IP_CHANGE_TIMEZONE)
+            created = stamp.isoformat()
+            expires = (stamp + timedelta(days=90)).isoformat()
+
+    status = row["ip_change_status"]
+    if replace_token and status in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE"):
+        status = "IDLE"
+    conn.execute("""UPDATE servers SET ip_change_provider=?,ip_change_auto_enabled=?,
+        ip_change_token_enc=?,ip_change_token_created_at=?,ip_change_token_expires_at=?,
+        ip_change_token_issued_on=?,ip_change_token_rejected=?,ip_change_token_verified_at=?,
+        ip_change_last_error=CASE WHEN ip_change_status IS NOT ? THEN NULL ELSE ip_change_last_error END,
+        ip_change_status=? WHERE id=?""",
+        (provider, int(auto), encrypt_text(token) if replace_token else current_cipher, created, expires, issued,
+         0 if replace_token else row["ip_change_token_rejected"],
+         None if replace_token else row["ip_change_token_verified_at"], status, status, row["id"]))
 
 
 @app.post("/servers/<int:server_id>/ip-change/settings")
@@ -7115,42 +7258,92 @@ def _ip_change_expiry_display(value):
 def ip_change_settings(server_id):
     if not _ip_change_csrf_ok():
         abort(403)
-    provider = request.form.get("ip_change_provider", "").strip().lower()
-    if provider in ip_change_service.PROVIDERS:
-        provider = "lala.gg"
-    elif provider:
-        flash("Provider đổi IPv4 chưa được hỗ trợ.")
-        return redirect(url_for("servers_page", ip_change=server_id))
+    raw_provider = request.form.get("ip_change_provider", "").strip().lower()
+    provider = _ip_change_provider(raw_provider)
     token = request.form.get("ip_change_token", "").strip()
-    if len(token) > 4096 or any(not 33 <= ord(char) <= 126 for char in token):
-        flash("API Token có định dạng không hợp lệ.")
-        return redirect(url_for("servers_page", ip_change=server_id))
+    issued_on = request.form.get("ip_change_token_issued_on") or None
+    if request.form.get("ip_change_forget_date") == "yes":
+        if issued_on:
+            flash("Chọn ngày tạo mới hoặc bỏ ngày tạo đã lưu.")
+            return redirect(url_for("ip_change_page", server=server_id, _anchor=f"ip-vps-{server_id}"))
+        issued_on = ""
     auto = bool(provider and request.form.get("ip_change_auto_enabled") == "on")
-    now = datetime.now(timezone.utc)
-    with closing(db()) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
-        if row is None:
-            abort(404)
-        changing_credentials = token or provider != row["ip_change_provider"]
-        if changing_credentials and row["ip_change_status"] in ("PENDING", "SUBMITTING"):
-            flash("Hãy chờ gửi xong yêu cầu trước khi thay đổi provider hoặc Token.")
-            return redirect(url_for("servers_page", ip_change=server_id))
-        status = row["ip_change_status"]
-        if token and status in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE"):
-            status = "IDLE"
-        conn.execute("""UPDATE servers SET ip_change_provider=?,ip_change_auto_enabled=?,
-            ip_change_token_enc=COALESCE(?,ip_change_token_enc),
-            ip_change_token_rejected=CASE WHEN ? THEN 0 ELSE ip_change_token_rejected END,
-            ip_change_token_created_at=COALESCE(?,ip_change_token_created_at),
-            ip_change_token_expires_at=COALESCE(?,ip_change_token_expires_at),
-            ip_change_last_error=CASE WHEN ip_change_status IS NOT ? THEN NULL ELSE ip_change_last_error END,
-            ip_change_status=? WHERE id=?""",
-            (provider, int(auto), encrypt_text(token) if token else None, bool(token),
-             now.isoformat() if token else None, (now + timedelta(days=90)).isoformat() if token else None,
-             status, status, server_id))
-    flash("Đã lưu cấu hình đổi IPv4.")
-    return redirect(url_for("servers_page", ip_change=server_id))
+    try:
+        if raw_provider and not provider:
+            raise ValueError("Provider đổi IPv4 chưa được hỗ trợ.")
+        if token and not provider:
+            raise ValueError("Chọn provider cho API Token.")
+        _ip_change_validate(token, issued_on)
+        with closing(db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
+            if row is None:
+                abort(404)
+            _ip_change_assert_token_owners(conn, [(token, server_id)] if token else [])
+            _ip_change_save(conn, row, provider, token, issued_on, auto)
+        flash("Đã lưu cấu hình đổi IPv4.")
+    except ValueError as exc:
+        flash(str(exc))
+    return redirect(url_for("ip_change_page", server=server_id, _anchor=f"ip-vps-{server_id}"))
+
+
+@app.post("/ip-change/assign")
+@login_required
+def ip_change_assign():
+    if not _ip_change_csrf_ok():
+        abort(403)
+    focus = None
+    try:
+        ids = _ip_change_ids(request.form.getlist("server_id"))
+        provider = _ip_change_provider(request.form.get("provider", "").strip().lower())
+        tokens = [token.strip() for token in request.form.getlist("token")]
+        dates = request.form.getlist("issued_on")
+        if not provider or len(tokens) != len(ids) or len(dates) != len(ids) or not all(tokens):
+            raise ValueError("Chọn provider và nhập một Token riêng cho từng VPS.")
+        replace = request.form.get("replace_existing") == "yes"
+        for token, issued_on in zip(tokens, dates):
+            _ip_change_validate(token, issued_on)
+        with closing(db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = _ip_change_rows(conn, ids)
+            if not replace and any(row["ip_change_token_enc"] for row in rows.values()):
+                raise ValueError("Có VPS đã lưu Token. Xác nhận thay thế hoặc chọn VPS khác.")
+            _ip_change_assert_token_owners(conn, list(zip(tokens, ids)))
+            for sid, token, issued_on in zip(ids, tokens, dates):
+                row = rows[sid]
+                _ip_change_save(conn, row, provider, token, issued_on, bool(row["ip_change_auto_enabled"]))
+        focus = ids[0] if len(ids) == 1 else None
+        flash(f"Đã lưu API Token cho {len(ids)} VPS.")
+    except ValueError as exc:
+        flash(str(exc))
+    return redirect(url_for("ip_change_page", server=focus, _anchor=f"ip-vps-{focus}" if focus else None))
+
+
+@app.post("/ip-change/auto")
+@login_required
+def ip_change_auto():
+    if not _ip_change_csrf_ok():
+        abort(403)
+    focus = None
+    try:
+        ids = _ip_change_ids(request.form.getlist("server_id"), limit=1000)
+        option = request.form.get("auto")
+        if option not in ("on", "off"):
+            raise ValueError("Chọn bật hoặc tắt Auto.")
+        enabled = option == "on"
+        with closing(db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = _ip_change_rows(conn, ids)
+            if enabled and any(not _ip_change_provider(row["ip_change_provider"])
+                               or not row["ip_change_token_enc"] for row in rows.values()):
+                raise ValueError("Cần phân bổ API Token cho tất cả VPS được chọn trước khi bật Auto.")
+            conn.executemany("UPDATE servers SET ip_change_auto_enabled=? WHERE id=?",
+                             [(int(enabled), sid) for sid in ids])
+        focus = ids[0] if len(ids) == 1 else None
+        flash(f"Đã {'bật' if enabled else 'tắt'} Auto cho {len(ids)} VPS.")
+    except ValueError as exc:
+        flash(str(exc))
+    return redirect(url_for("ip_change_page", server=focus, _anchor=f"ip-vps-{focus}" if focus else None))
 
 
 @app.post("/servers/<int:server_id>/ip-change/request")
@@ -7165,7 +7358,7 @@ def ip_change_request(server_id):
         if queued:
             ip_change_service.wake_worker(sys.modules[__name__], queued=True)
         flash(message)
-    return redirect(url_for("servers_page", ip_change=server_id))
+    return redirect(url_for("ip_change_page", server=server_id, _anchor=f"ip-vps-{server_id}"))
 
 
 @app.get("/servers/<int:server_id>/ip-change/history")
@@ -7174,7 +7367,7 @@ def ip_change_history(server_id):
     with closing(db()) as conn:
         if conn.execute("SELECT 1 FROM servers WHERE id=?", (server_id,)).fetchone() is None:
             abort(404)
-        rows = conn.execute("""SELECT mode,status,message,provider_job_id,created_at
+        rows = conn.execute("""SELECT mode,status,message,created_at
                                FROM ip_change_history WHERE server_id=? ORDER BY id DESC LIMIT 50""",
                             (server_id,)).fetchall()
     response = jsonify(ok=True, history=[dict(row) for row in rows])

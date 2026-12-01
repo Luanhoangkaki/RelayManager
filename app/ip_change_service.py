@@ -49,6 +49,11 @@ def _is_ipv4(ip):
         return False
 
 
+def token_expiry(row):
+    # v90 dates were derived from the time the credential was saved.
+    return _parse(row["ip_change_token_expires_at"]) if row["ip_change_token_issued_on"] else None
+
+
 def _insert_history(conn, row, status, message, now, job_id=None):
     conn.execute("""INSERT INTO ip_change_history
         (server_id,mode,status,message,provider_job_id,idempotency_key,created_at)
@@ -77,9 +82,9 @@ def request_problem(row, now):
         return "API Token không sử dụng được. Hãy nhập Token mới."
     if not row["ip_change_token_enc"]:
         return "Chưa lưu API Token."
-    expires = _parse(row["ip_change_token_expires_at"])
+    expires = token_expiry(row)
     if expires and now >= expires:
-        return "API Token đã hết hạn. Hãy nhập Token mới."
+        return "API Token đã quá hạn dự kiến. Hãy kiểm tra ngày tạo hoặc thay Token."
     last_request = _parse(row["ip_change_last_request_at"])
     retry_at = _parse(row["ip_change_retry_after"])
     if (last_request and now - last_request < COOLDOWN) or (retry_at and now < retry_at):
@@ -147,7 +152,7 @@ def _auto_allowed(main, row, cfg, now):
 
 
 def _token(main, row, now):
-    expires = _parse(row["ip_change_token_expires_at"])
+    expires = token_expiry(row)
     if (row["ip_change_provider"] in PROVIDERS and not row["ip_change_token_rejected"]
             and not (expires and now >= expires)):
         return main.decrypt_text(row["ip_change_token_enc"])
@@ -190,7 +195,7 @@ def _claim(main, server_id, cfg):
         return row, token
 
 
-def _finish(main, row, expected, status, message, *, token_rejected=False, **fields):
+def _finish(main, row, expected, status, message, *, token_rejected=False, token_verified=False, **fields):
     now = datetime.now(timezone.utc)
     with closing(main.db()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -198,8 +203,12 @@ def _finish(main, row, expected, status, message, *, token_rejected=False, **fie
                                AND ip_change_idempotency_key IS ?""",
                              (row["id"], expected, row["ip_change_idempotency_key"])).fetchone()
         if fresh is not None:
-            if token_rejected and fresh["ip_change_token_enc"] == row["ip_change_token_enc"]:
-                conn.execute("UPDATE servers SET ip_change_token_rejected=1 WHERE id=?", (row["id"],))
+            if ((token_rejected or token_verified)
+                    and fresh["ip_change_token_enc"] == row["ip_change_token_enc"]
+                    and fresh["ip_change_provider"] == row["ip_change_provider"]):
+                conn.execute("""UPDATE servers SET ip_change_token_rejected=?,ip_change_token_verified_at=?
+                                WHERE id=?""",
+                             (int(token_rejected), now.isoformat() if token_verified else None, row["id"]))
             _transition(conn, fresh, status, message, now, **fields)
 
 
@@ -228,7 +237,7 @@ def _submit(main, row, token):
         if response.retry_after:
             poll_after = (datetime.now(timezone.utc) + timedelta(seconds=response.retry_after)).isoformat()
         _finish(main, row, "SUBMITTING", "POLLING", "Đã nhận Job ID. Chờ kiểm tra và heartbeat.",
-                job_id=job_id, retry_at=poll_after)
+                job_id=job_id, retry_at=poll_after, token_verified=True)
     else:
         _finish(main, row, "SUBMITTING", "NEEDS_VERIFICATION",
                 "POST phản hồi chưa đủ để xác định Job ID. Chờ heartbeat xác minh IPv4.", error=True)
@@ -258,7 +267,8 @@ def _poll_one(main, row, now):
                     job_id=job_id, retry_at=_retry_at(response.retry_after), error=True)
             return
         _finish(main, row, "POLLING", "NEEDS_VERIFICATION",
-                "Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4.", job_id=job_id)
+                "Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4.",
+                job_id=job_id, token_verified=True)
 
 
 def _reconcile(main, row, cfg, now):

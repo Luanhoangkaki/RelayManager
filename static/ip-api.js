@@ -1,0 +1,173 @@
+(() => {
+  const page = document.getElementById('ip-api-page');
+  if (!page) return;
+  const rows = [...page.querySelectorAll('.ip-api-row')];
+  const search = page.querySelector('#ip-api-search');
+  const filters = ['local', 'provider', 'state', 'auto'].map(name => page.querySelector('#ip-api-' + name));
+  const pickAll = page.querySelector('#ip-api-pick-all');
+  const selectedButton = page.querySelector('[data-assign="selected"]');
+  const bulkAuto = page.querySelector('#ip-api-bulk-auto');
+  const assignment = page.querySelector('#ip-api-assignment');
+  const assignmentForm = assignment.querySelector('form');
+  const assignments = page.querySelector('#ip-api-assignment-rows');
+  const template = page.querySelector('#ip-api-assignment-template');
+  const addRowButton = page.querySelector('#ip-api-add-row');
+  const config = page.querySelector('#ip-api-config');
+  const confirmation = page.querySelector('#ip-api-confirm');
+  const rowLimit = 50;
+
+  const checkedRows = () => rows.filter(row => !row.hidden && row.querySelector('.ip-api-pick').checked);
+  const historyRow = row => row.nextElementSibling;
+
+  function updateSelection() {
+    const visibleCount = rows.filter(row => !row.hidden).length;
+    const picked = checkedRows();
+    page.querySelector('#ip-api-count').textContent = visibleCount + ' VPS';
+    page.querySelector('#ip-api-selection').textContent = picked.length + ' VPS đã chọn';
+    pickAll.disabled = visibleCount === 0;
+    pickAll.checked = visibleCount > 0 && picked.length === visibleCount;
+    pickAll.indeterminate = picked.length > 0 && picked.length < visibleCount;
+    selectedButton.disabled = picked.length === 0 || picked.length > rowLimit;
+    selectedButton.title = picked.length > rowLimit ? 'Chọn tối đa 50 VPS mỗi lần phân bổ' : '';
+    for (const button of bulkAuto.querySelectorAll('button')) button.disabled = picked.length === 0;
+  }
+
+  function applyFilters() {
+    const needle = search.value.trim().toLocaleLowerCase('vi');
+    const [local, provider, state, auto] = filters.map(filter => filter.value);
+    let matches = 0;
+    for (const row of rows) {
+      const data = row.dataset;
+      const haystack = [data.name, data.ip, data.provider].join(' ').toLocaleLowerCase('vi');
+      const show = (!local || data.local === local) && (!provider || (data.provider || '__none') === provider)
+        && (!state || data.state === state) && (!auto || data.auto === auto) && haystack.includes(needle);
+      row.hidden = !show;
+      historyRow(row).hidden = !show || !historyRow(row).querySelector('details').open;
+      if (show) matches++;
+      else row.querySelector('.ip-api-pick').checked = false;
+    }
+    page.querySelector('#ip-api-empty').hidden = matches > 0;
+    updateSelection();
+  }
+
+  function addAssignment(server = '') {
+    if (assignments.childElementCount >= rowLimit) return;
+    const entry = template.content.cloneNode(true);
+    entry.querySelector('select').value = server;
+    assignments.append(entry);
+    updateAssignmentControls();
+  }
+
+  function updateAssignmentControls() {
+    addRowButton.disabled = assignments.childElementCount >= rowLimit;
+    for (const button of assignments.querySelectorAll('[data-remove-row]')) {
+      button.disabled = assignments.childElementCount <= 1;
+      button.hidden = addRowButton.hidden;
+    }
+  }
+
+  function openAssignment(mode) {
+    assignmentForm.reset();
+    assignments.replaceChildren();
+    assignment.classList.toggle('wide', mode !== 'single');
+    assignment.querySelector('h2').textContent = {
+      single: 'Thêm API Token', bulk: 'Nhập API Token hàng loạt', selected: 'Phân bổ API',
+    }[mode];
+    addRowButton.hidden = mode === 'single';
+    if (mode === 'selected') {
+      for (const row of checkedRows()) addAssignment(row.dataset.server);
+    } else {
+      addAssignment();
+      if (mode === 'bulk' && rows.length > 1) addAssignment();
+    }
+    assignment.showModal();
+  }
+
+  function openRowDialog(dialog, row) {
+    const form = dialog.querySelector('form');
+    form.reset();
+    dialog.querySelector('[data-target]').textContent = row.dataset.name + (row.dataset.ip ? ' · ' + row.dataset.ip : '');
+    if (dialog === config) {
+      form.action = row.dataset.configUrl;
+      form.elements.ip_change_provider.value = row.dataset.provider;
+      form.elements.ip_change_token.placeholder = row.dataset.tokenSaved === 'yes' ? 'Đã lưu · nhập để thay' : 'Nhập API Token';
+      form.elements.ip_change_auto_enabled.checked = row.dataset.auto === 'on';
+      const dateNote = dialog.querySelector('[data-existing-date]');
+      dateNote.hidden = !row.dataset.issued;
+      dateNote.textContent = 'Ngày tạo đã lưu: ' + row.dataset.issued.split('-').reverse().join('/');
+      dialog.querySelector('[data-forget-date]').hidden = !row.dataset.issued;
+    } else {
+      form.action = row.dataset.changeUrl;
+    }
+    dialog.showModal();
+  }
+
+  async function loadHistory(row, events) {
+    events.textContent = 'Đang tải lịch sử…';
+    try {
+      const response = await fetch(row.dataset.historyUrl, {cache: 'no-store'});
+      if (!response.ok) throw new Error('history unavailable');
+      const {history} = await response.json();
+      events.textContent = history.length ? '' : 'Chưa có tác vụ đổi IPv4.';
+      for (const task of history) {
+        const entry = document.createElement('div');
+        const time = document.createElement('time');
+        const message = document.createElement('span');
+        entry.className = 'ip-api-event';
+        time.textContent = new Date(task.created_at).toLocaleString('vi-VN', {timeZone: 'Asia/Ho_Chi_Minh'});
+        message.textContent = ({auto: 'Auto', manual: 'Thủ công', poll: 'Kiểm tra'}[task.mode] || 'Tác vụ') + ' · ' + task.message;
+        entry.append(time, message);
+        events.append(entry);
+      }
+    } catch {
+      events.textContent = 'Không tải được lịch sử đổi IPv4.';
+    }
+  }
+
+  for (const row of rows) {
+    const details = historyRow(row).querySelector('details');
+    const button = row.querySelector('[data-history]');
+    button.addEventListener('click', () => {
+      if (!details.open) historyRow(row).hidden = false;
+      details.open = !details.open;
+    });
+    details.addEventListener('toggle', () => {
+      historyRow(row).hidden = row.hidden || !details.open;
+      button.setAttribute('aria-expanded', String(details.open));
+      if (details.open && !row.hidden) loadHistory(row, details.querySelector('.ip-api-history-events'));
+    });
+    row.querySelector('[data-configure]').addEventListener('click', () => openRowDialog(config, row));
+    row.querySelector('[data-change]').addEventListener('click', () => openRowDialog(confirmation, row));
+    row.querySelector('.ip-api-pick').addEventListener('change', updateSelection);
+  }
+
+  search.addEventListener('input', applyFilters);
+  for (const filter of filters) filter.addEventListener('change', applyFilters);
+  pickAll.addEventListener('change', () => {
+    for (const row of rows) if (!row.hidden) row.querySelector('.ip-api-pick').checked = pickAll.checked;
+    updateSelection();
+  });
+  for (const button of page.querySelectorAll('[data-assign]')) {
+    button.addEventListener('click', () => openAssignment(button.dataset.assign));
+  }
+  for (const dialog of page.querySelectorAll('dialog')) {
+    for (const button of dialog.querySelectorAll('[data-close]')) button.addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => dialog.querySelector('form').reset());
+  }
+  addRowButton.addEventListener('click', () => addAssignment());
+  assignments.addEventListener('click', event => {
+    const button = event.target.closest('[data-remove-row]');
+    if (!button) return;
+    button.closest('.ip-api-assignment-row').remove();
+    updateAssignmentControls();
+  });
+
+  applyFilters();
+  const focus = new URLSearchParams(location.search).get('server');
+  const targeted = rows.find(row => row.dataset.server === focus);
+  if (targeted) {
+    targeted.classList.add('targeted');
+    targeted.focus({preventScroll: true});
+    targeted.scrollIntoView({block: 'nearest'});
+  }
+})();
