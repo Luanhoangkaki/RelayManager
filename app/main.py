@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, render_template, redirect, url_for, flash, Response
+from flask import Flask, request, jsonify, render_template, redirect, url_for, flash, Response, session, abort
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from werkzeug.security import check_password_hash
 from cryptography.fernet import Fernet, InvalidToken
@@ -12,9 +12,17 @@ import secrets
 import uuid
 import base64
 import json
+import sys
 import requests
 import subprocess
 import shlex
+
+from contextlib import closing
+
+try:
+    from app import ip_change_service
+except ImportError:
+    import ip_change_service
 import shutil
 import re
 from datetime import datetime, timezone, timedelta
@@ -815,6 +823,31 @@ def ensure_schema():
     safe_add_column(conn, "servers", "resource_disk_used_bytes", "resource_disk_used_bytes INTEGER")
     safe_add_column(conn, "servers", "resource_disk_total_bytes", "resource_disk_total_bytes INTEGER")
     safe_add_column(conn, "servers", "resource_updated_at", "resource_updated_at TEXT")
+    # V8.9.9.90: provider IPv4 change is opt-in and additive. Tokens use the
+    # existing Fernet cipher; no provider response is trusted for IP/DNS state.
+    safe_add_column(conn, "servers", "ip_change_provider", "ip_change_provider TEXT DEFAULT ''")
+    safe_add_column(conn, "servers", "ip_change_token_enc", "ip_change_token_enc TEXT")
+    safe_add_column(conn, "servers", "ip_change_token_created_at", "ip_change_token_created_at TEXT")
+    safe_add_column(conn, "servers", "ip_change_token_expires_at", "ip_change_token_expires_at TEXT")
+    safe_add_column(conn, "servers", "ip_change_token_rejected", "ip_change_token_rejected INTEGER DEFAULT 0")
+    safe_add_column(conn, "servers", "ip_change_auto_enabled", "ip_change_auto_enabled INTEGER DEFAULT 0")
+    safe_add_column(conn, "servers", "ip_change_status", "ip_change_status TEXT DEFAULT 'IDLE'")
+    safe_add_column(conn, "servers", "ip_change_provider_job_id", "ip_change_provider_job_id TEXT")
+    safe_add_column(conn, "servers", "ip_change_idempotency_key", "ip_change_idempotency_key TEXT")
+    safe_add_column(conn, "servers", "ip_change_blocked_ip", "ip_change_blocked_ip TEXT")
+    safe_add_column(conn, "servers", "ip_change_last_auto_at", "ip_change_last_auto_at TEXT")
+    safe_add_column(conn, "servers", "ip_change_retry_after", "ip_change_retry_after TEXT")
+    safe_add_column(conn, "servers", "ip_change_last_error", "ip_change_last_error TEXT")
+    safe_add_column(conn, "servers", "ip_change_last_request_at", "ip_change_last_request_at TEXT")
+    safe_add_column(conn, "servers", "ip_change_mode", "ip_change_mode TEXT")
+    safe_add_column(conn, "servers", "ip_change_seen_ip", "ip_change_seen_ip TEXT")
+    safe_add_column(conn, "servers", "ip_change_probe_ip", "ip_change_probe_ip TEXT")
+    safe_add_column(conn, "servers", "ip_change_outbound_ip", "ip_change_outbound_ip TEXT")
+    conn.execute("""CREATE TABLE IF NOT EXISTS ip_change_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER NOT NULL,
+        mode TEXT NOT NULL, status TEXT NOT NULL, message TEXT,
+        provider_job_id TEXT, idempotency_key TEXT, created_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ip_change_history_server ON ip_change_history(server_id,id DESC)")
 
     # Repair historical SSH-auth mismatches from older bulk-import builds.
     conn.execute("""
@@ -3726,6 +3759,13 @@ def monitor_cycle():
 
 ensure_schema()
 
+@app.before_request
+def wake_ip_change_worker():
+    # The updater restarts the panel alone. Elect the worker from a panel
+    # request (including updater health checks), after Gunicorn forks.
+    ip_change_service.wake_worker(sys.modules[__name__])
+
+
 @app.get("/health")
 def health():
     return jsonify({"ok": True, "service": "relay-manager"})
@@ -4113,6 +4153,10 @@ def servers_page():
         item["latest_install_log"] = latest_install_logs.get(row["id"])
         item["active_job"] = active_jobs.get(row["id"])
         item["latest_job"] = latest_jobs.get(row["id"])
+        item["ip_change_token_saved"] = bool(item.pop("ip_change_token_enc"))
+        item["ip_change_csrf"] = _ip_change_csrf_token()
+        item["ip_change_unavailable"] = ip_change_service.request_problem(row, datetime.now(timezone.utc))
+        item["ip_change_token_expiry_display"] = _ip_change_expiry_display(row["ip_change_token_expires_at"])
         servers.append(item)
     # V8.9.9.59: presentation-only grouping. Each VPS Group gets its own table.
     # Membership remains sourced from servers.group_name; no DNS/Controller logic changes.
@@ -7046,6 +7090,98 @@ def authorized_agent_row(server_uuid):
     return row
 
 
+def _ip_change_csrf_token():
+    value = session.get("ip_change_csrf")
+    if not value:
+        value = secrets.token_urlsafe(24)
+        session["ip_change_csrf"] = value
+    return value
+
+
+def _ip_change_csrf_ok():
+    expected = session.get("ip_change_csrf")
+    return bool(expected and hmac.compare_digest(expected.encode(), request.form.get("csrf_token", "").encode()))
+
+
+def _ip_change_expiry_display(value):
+    try:
+        return datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
+    except (TypeError, ValueError):
+        return ""
+
+
+@app.post("/servers/<int:server_id>/ip-change/settings")
+@login_required
+def ip_change_settings(server_id):
+    if not _ip_change_csrf_ok():
+        abort(403)
+    provider = request.form.get("ip_change_provider", "").strip().lower()
+    if provider in ip_change_service.PROVIDERS:
+        provider = "lala.gg"
+    elif provider:
+        flash("Provider đổi IPv4 chưa được hỗ trợ.")
+        return redirect(url_for("servers_page", ip_change=server_id))
+    token = request.form.get("ip_change_token", "").strip()
+    if len(token) > 4096 or any(not 33 <= ord(char) <= 126 for char in token):
+        flash("API Token có định dạng không hợp lệ.")
+        return redirect(url_for("servers_page", ip_change=server_id))
+    auto = bool(provider and request.form.get("ip_change_auto_enabled") == "on")
+    now = datetime.now(timezone.utc)
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
+        if row is None:
+            abort(404)
+        changing_credentials = token or provider != row["ip_change_provider"]
+        if changing_credentials and row["ip_change_status"] in ("PENDING", "SUBMITTING"):
+            flash("Hãy chờ gửi xong yêu cầu trước khi thay đổi provider hoặc Token.")
+            return redirect(url_for("servers_page", ip_change=server_id))
+        status = row["ip_change_status"]
+        if token and status in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE"):
+            status = "IDLE"
+        conn.execute("""UPDATE servers SET ip_change_provider=?,ip_change_auto_enabled=?,
+            ip_change_token_enc=COALESCE(?,ip_change_token_enc),
+            ip_change_token_rejected=CASE WHEN ? THEN 0 ELSE ip_change_token_rejected END,
+            ip_change_token_created_at=COALESCE(?,ip_change_token_created_at),
+            ip_change_token_expires_at=COALESCE(?,ip_change_token_expires_at),
+            ip_change_last_error=CASE WHEN ip_change_status IS NOT ? THEN NULL ELSE ip_change_last_error END,
+            ip_change_status=? WHERE id=?""",
+            (provider, int(auto), encrypt_text(token) if token else None, bool(token),
+             now.isoformat() if token else None, (now + timedelta(days=90)).isoformat() if token else None,
+             status, status, server_id))
+    flash("Đã lưu cấu hình đổi IPv4.")
+    return redirect(url_for("servers_page", ip_change=server_id))
+
+
+@app.post("/servers/<int:server_id>/ip-change/request")
+@login_required
+def ip_change_request(server_id):
+    if not _ip_change_csrf_ok():
+        abort(403)
+    if request.form.get("confirm_downtime") != "yes":
+        flash("Cần xác nhận VPS sẽ tắt/bật lại trong quá trình đổi IPv4.")
+    else:
+        queued, message = ip_change_service.start_change(sys.modules[__name__], server_id)
+        if queued:
+            ip_change_service.wake_worker(sys.modules[__name__], queued=True)
+        flash(message)
+    return redirect(url_for("servers_page", ip_change=server_id))
+
+
+@app.get("/servers/<int:server_id>/ip-change/history")
+@login_required
+def ip_change_history(server_id):
+    with closing(db()) as conn:
+        if conn.execute("SELECT 1 FROM servers WHERE id=?", (server_id,)).fetchone() is None:
+            abort(404)
+        rows = conn.execute("""SELECT mode,status,message,provider_job_id,created_at
+                               FROM ip_change_history WHERE server_id=? ORDER BY id DESC LIMIT 50""",
+                            (server_id,)).fetchall()
+    response = jsonify(ok=True, history=[dict(row) for row in rows])
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/api/v1/china-target/config")
 def china_target_config():
     server_uuid=request.args.get("server_uuid","")
@@ -7144,6 +7280,8 @@ def china_target_report():
     conn.execute(f"""UPDATE servers SET {status_field}=?,{fail_field}=?,{recover_field}=?,
                      {last_field}=?,{latency_field}=?,{target_field}=?,{note_field}=?,updated_at=? WHERE id=?""",
                  (new_status,new_fail,new_recover,now,latency,target,note,now,row["id"]))
+    if not is_v6:
+        conn.execute("UPDATE servers SET ip_change_outbound_ip=? WHERE id=?", (row["current_ip"], row["id"]))
     conn.commit(); fresh=conn.execute("SELECT * FROM servers WHERE id=?",(row["id"],)).fetchone(); conn.close()
     if new_status!=old_status:
         fam="IPv6" if is_v6 else "IPv4"
@@ -7295,8 +7433,10 @@ def heartbeat():
             china_last_check=NULL,china_last_latency_ms=NULL,china_probe_note='IP vừa đổi - chờ China Check',china_good_port=NULL,
             china_outbound_status='UNKNOWN',china_outbound_fail_count=0,china_outbound_recover_count=0,
             china_outbound_last_check=NULL,china_outbound_latency_ms=NULL,china_outbound_target=NULL,
-            china_outbound_note='IP vừa đổi - chờ China outbound check'
+            china_outbound_note='IP vừa đổi - chờ China outbound check',
+            ip_change_probe_ip=NULL,ip_change_outbound_ip=NULL
             WHERE id=?""",(server_id,))
+    ip_change_service.record_heartbeat(conn, server_id, current_ip)
     if ipv6_changed:
         conn.execute("""UPDATE servers SET
             china_status_v6='UNKNOWN',china_fail_count_v6=0,china_success_count_v6=0,china_recover_count_v6=0,
@@ -7490,6 +7630,8 @@ def probe_report():
                      {recover_field}=?,{last_field}=?,{latency_field}=?,{good_field}=?,
                      {note_field}=?,updated_at=? WHERE server_uuid=?""",
                  (new_status,new_fail,new_success,new_recover,now,latency_ms,new_good,note,now,server_uuid))
+    if not is_v6:
+        conn.execute("UPDATE servers SET ip_change_probe_ip=? WHERE id=?", (row["current_ip"], row["id"]))
     sid=row["id"]; conn.commit(); fresh=conn.execute("SELECT * FROM servers WHERE id=?",(sid,)).fetchone(); conn.close()
 
     if new_status!=old_status:

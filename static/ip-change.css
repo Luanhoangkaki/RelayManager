@@ -1,0 +1,155 @@
+.ip-change-section {
+  color: var(--vps-ink);
+}
+
+.ip-change-heading,
+.ip-change-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ip-change-heading {
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.ip-change-heading .manage-title {
+  margin: 0;
+}
+
+.ip-change-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 9px;
+  border: 1px solid var(--vps-line);
+  border-radius: 999px;
+  background: var(--vps-control);
+  color: var(--vps-ink);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ip-change-pill:is([data-status="PENDING"], [data-status="SUBMITTING"], [data-status="POLLING"],
+                   [data-status="NEEDS_VERIFICATION"], [data-status="VERIFIED_PENDING_DNS"]) {
+  background: var(--vps-blue-soft);
+  color: var(--vps-blue);
+}
+
+.ip-change-form {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 8px;
+}
+
+.ip-change-form label,
+.ip-change-section .ip-change-note,
+.ip-change-section .ip-change-expiry {
+  font-size: 12px;
+  color: var(--vps-muted);
+}
+
+.ip-change-form label:not(.ip-change-auto) {
+  display: grid;
+  gap: 4px;
+}
+
+.ip-change-form input[type="password"],
+.ip-change-form select {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 35px;
+  padding: 6px 9px;
+  color: var(--vps-ink);
+  background: var(--vps-control);
+  border: 1px solid var(--vps-line);
+  border-radius: 8px;
+}
+
+.ip-change-form input[type="password"]::placeholder {
+  color: var(--vps-muted);
+  opacity: .85;
+}
+
+body.dark .ip-change-form {
+  color-scheme: dark;
+}
+
+.ip-change-expiry {
+  grid-column: 1 / -1;
+}
+
+.ip-change-auto {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  grid-column: 1 / -1;
+}
+
+.ip-change-auto input {
+  margin: 0;
+}
+
+.ip-change-form .outline-small {
+  grid-column: 1 / -1;
+  justify-self: start;
+  color: var(--vps-ink);
+  background: var(--vps-control);
+  border-color: var(--vps-line);
+}
+
+.ip-change-status {
+  margin-top: 12px;
+}
+
+.ip-change-note {
+  display: block;
+  margin-top: 5px;
+}
+
+.ip-change-section .ip-change-button {
+  width: 100%;
+  margin: 8px 0 0;
+  min-height: 34px;
+  color: #fff;
+  font-weight: 700;
+  background: var(--vps-action);
+  border-color: var(--vps-action-line);
+}
+
+.ip-change-section .ip-change-button:disabled {
+  color: var(--vps-muted);
+  background: var(--vps-control);
+  border-color: var(--vps-line);
+  cursor: not-allowed;
+}
+
+.ip-change-history {
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.ip-change-history summary {
+  color: var(--vps-blue);
+  cursor: pointer;
+  font-weight: 700;
+  padding: 4px 0;
+}
+
+.ip-change-history-results {
+  max-height: 190px;
+  overflow: auto;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+
+.ip-change-history-results > div {
+  border-top: 1px solid var(--vps-line);
+  padding: 7px 2px;
+}
+
+.ip-change-history-results time {
+  color: var(--vps-muted);
+}

@@ -15,7 +15,7 @@
 :where(body:not(.theme-managed)) .topbar{background:#fff!important;border-bottom:1px solid #edf0f4!important}
 :where(body:not(.theme-managed)) .main{background:#f4f7fb!important}
 </style>
-</head>
+{% block page_styles %}{% endblock %}</head>
 <body{% if theme_managed %} class="theme-managed"{% endif %}>
 <script>try { if (localStorage.getItem('relay_theme') === 'dark') document.body.classList.add('dark'); } catch (_) {}</script>
 <div class="app-shell">
