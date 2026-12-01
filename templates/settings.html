@@ -59,7 +59,7 @@
   <p class="form-note">Mỗi dòng một IP. Với <b>ICMP</b> chỉ cần IP; với <b>TCP/AUTO</b> có thể dùng <b>IP</b> hoặc <b>IP|PORT</b>. Hai danh sách hoạt động độc lập; IPv4 không được dùng cho AAAA và IPv6 không được dùng cho A.</p>
   <p class="form-note">Có thể kéo góc dưới bên phải của từng ô để chỉnh <b>chiều ngang và chiều dọc</b> khi cần.</p>
 
-  <hr style="margin:18px 0;border:0;border-top:1px solid #e5e7eb">
+  <hr style="margin:18px 0;border:0;border-top:1px solid var(--theme-line, #e5e7eb)">
 
   <label class="switch-line"><input type="checkbox" name="china_probe_enabled" {% if settings.china_probe_enabled %}checked{% endif %}><span>Bật China Probe bên ngoài (tùy chọn, chạy song song)</span></label>
   <p class="form-note">Probe bên ngoài và VPS tự kiểm tra có thể chạy đồng thời. Chỉ cần một cơ chế báo BLOCKED thì DNS giữ OFF.</p>

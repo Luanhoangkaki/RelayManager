@@ -5,20 +5,12 @@
   background: linear-gradient(130deg, #f5f3ff, #eeeffc);
 }
 
-.main:has(> .page > .ssh-keys-page) {
-  background: #eeeffc !important; /* Base template sets the main background inline. */
+body:not(.dark) .main:has(> .page > .ssh-keys-page) {
+  --theme-canvas: #eeeffc;
 }
 
 body.dark .page:has(> .ssh-keys-page) {
-  background: linear-gradient(130deg, #18162a, #151c30);
-}
-
-body.dark .main:has(> .page > .ssh-keys-page) {
-  background: #151c30 !important;
-}
-
-body.dark .main:has(> .page > .ssh-keys-page) > .footer {
-  color: #b9c7e4;
+  background: linear-gradient(130deg, var(--theme-surface), var(--theme-canvas));
 }
 
 .ssh-keys-page {

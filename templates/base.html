@@ -1,3 +1,4 @@
+{% set theme_managed = request.path not in ['/', '/servers'] -%}
 <!doctype html>
 <html lang="vi">
 <head>
@@ -7,11 +8,16 @@
 <link rel="stylesheet" href="/static/v8.css">
 <link rel="stylesheet" href="/static/v898.css">
 <link rel="stylesheet" href="/static/update-panel.css">
+{% if theme_managed %}<link rel="stylesheet" href="{{ url_for('static', filename='theme-v89.css', v='fba5265281cd') }}">{% endif %}
 <style>
-.sidebar .version-badge{display:inline-flex!important;align-items:center!important;width:max-content;margin-top:5px!important;padding:2px 6px!important;border-radius:999px!important;background:linear-gradient(135deg,#028CFA 0%,#5544EF 100%)!important;border:1px solid #398CFF!important;color:#FFFFFF!important;font-size:14px!important;line-height:1!important;font-weight:700!important;opacity:1!important;text-shadow:none!important;box-shadow:none!important}.topbar{background:#fff!important;border-bottom:1px solid #edf0f4!important}.main{background:#f4f7fb!important}
+.sidebar .version-badge{display:inline-flex!important;align-items:center!important;width:max-content;margin-top:5px!important;padding:2px 6px!important;border-radius:999px!important;font-size:14px!important;line-height:1!important;opacity:1!important;text-shadow:none!important;box-shadow:none!important}
+:where(body:not(.theme-managed)) .sidebar .version-badge{background:linear-gradient(135deg,#028CFA 0%,#5544EF 100%)!important;border:1px solid #398CFF!important;color:#FFFFFF!important;font-weight:700!important}
+:where(body:not(.theme-managed)) .topbar{background:#fff!important;border-bottom:1px solid #edf0f4!important}
+:where(body:not(.theme-managed)) .main{background:#f4f7fb!important}
 </style>
 </head>
-<body>
+<body{% if theme_managed %} class="theme-managed"{% endif %}>
+<script>try { if (localStorage.getItem('relay_theme') === 'dark') document.body.classList.add('dark'); } catch (_) {}</script>
 <div class="app-shell">
   <aside class="sidebar" id="sidebar">
     <div class="brand">

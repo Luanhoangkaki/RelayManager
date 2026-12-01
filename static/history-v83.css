@@ -4,13 +4,10 @@
   padding: 10px 16px 0;
   background: linear-gradient(130deg, #eef3fc, #e1eafa);
 }
-.main:has(> .page > .history-page) {
-  background: #e5edfa !important; /* Base template sets the main background inline. */
+body:not(.dark) .main:has(> .page > .history-page) {
+  --theme-canvas: #e5edfa;
 }
-body.dark .page:has(> .history-page) { background: linear-gradient(130deg, #162338, #121e30); }
-body.dark .main:has(> .page > .history-page) { background: #121e30 !important; }
-body.dark .main:has(> .page > .history-page) > .footer { color: #b5c6df; }
-
+body.dark .page:has(> .history-page) { background: linear-gradient(130deg, var(--theme-surface), var(--theme-canvas)); }
 .history-page {
   --history-ink: #111e3a;
   --history-muted: #30496e;

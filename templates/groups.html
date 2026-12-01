@@ -3,7 +3,7 @@
 {% block content %}
 {% set create_errors = ['Vui lòng nhập tên nhóm.', 'Default là nhóm legacy đang bảo vệ hệ thống hiện tại.', 'Nhóm DNS riêng cần hostname DNS.', 'Tên nhóm đã tồn tại.'] %}
 {% set create_failed = get_flashed_messages() | select('in', create_errors) | first | default(false) %}
-<link rel="stylesheet" href="{{ url_for('static', filename='groups-v83.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='groups-v83.css', v='7af6fd88d187') }}">
 <!-- v81-hero v82-page-hero v82-eyebrow v82-hero-art presentation markers. -->
 <!-- legacy contract: <div id="groupCreateBody" hidden></div>; aria-expanded="false"; toggle.textContent=open ? 'Thu gọn' : 'Mở form' -->
 {% macro group_icon(name) -%}
