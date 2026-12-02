@@ -7205,9 +7205,12 @@ def ip_change_page():
             local=(row["local_code"] or "").strip().upper(),
             actual=(row["actual_location_code"] or "").strip().upper(),
             provider=_ip_change_provider(row["ip_change_provider"]),
+            token=(decrypt_text(row["ip_change_token_enc"]) if row["ip_change_token_enc"] else ""),
             token_saved=bool(row["ip_change_token_enc"]), api_state=state,
             issued_on=row["ip_change_token_issued_on"] or "",
             expiry=expiry.astimezone(IP_CHANGE_TIMEZONE).strftime("%d/%m/%Y") if expiry else "",
+            expiry_days=(max(0, int((expiry - now).total_seconds() // 86400)) if expiry else None),
+            expiry_class=("expired" if expiry and now >= expiry else "warning" if expiry and expiry - now <= timedelta(days=7) else "ok" if expiry else "unknown"),
             auto=bool(row["ip_change_auto_enabled"]),
             task_label=IP_CHANGE_TASK_LABELS.get(task, task), task_active=task in ip_change_service.ACTIVE_STATES,
             request_problem=ip_change_service.request_problem(row, now),
@@ -7280,7 +7283,18 @@ def _ip_change_save(conn, row, provider, token, issued_on, auto):
     issued = row["ip_change_token_issued_on"]
     created = row["ip_change_token_created_at"]
     expires = row["ip_change_token_expires_at"]
-    if replace_token or (issued_on is not None and (issued_on or None) != issued):
+    if replace_token and provider == "lala.gg":
+        issued = issued_on or None
+        created = expires = None
+        # A newly saved lala.gg credential gets a 90-day local estimate. An
+        # explicitly supplied creation date remains authoritative for legacy use.
+        if issued:
+            stamp = datetime.combine(date.fromisoformat(issued), datetime_time.min, IP_CHANGE_TIMEZONE)
+        else:
+            stamp = datetime.now(IP_CHANGE_TIMEZONE)
+        created = stamp.isoformat()
+        expires = (stamp + timedelta(days=90)).isoformat()
+    elif replace_token or (issued_on is not None and (issued_on or None) != issued):
         issued = issued_on or None
         created = expires = None
         if issued:
@@ -7359,7 +7373,9 @@ def ip_change_assign():
             _ip_change_assert_token_owners(conn, list(zip(tokens, ids)))
             for sid, token, issued_on in zip(ids, tokens, dates):
                 row = rows[sid]
-                _ip_change_save(conn, row, provider, token, issued_on, bool(row["ip_change_auto_enabled"]))
+                _ip_change_save(conn, row, provider, token,
+                                issued_on if (issued_on or token != decrypt_text(row["ip_change_token_enc"])) else None,
+                                bool(row["ip_change_auto_enabled"]))
         focus = ids[0] if len(ids) == 1 else None
         flash(f"Đã lưu API Token cho {len(ids)} VPS.")
     except ValueError as exc:

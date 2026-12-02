@@ -225,6 +225,12 @@ body.dark .ip-api-kpi[data-tone="cyan"] { --tile: #103f50; --tile-ink: #a0e9ff; 
 .ip-api-pill:is([data-state="error"], [data-state="expired"]) { color: var(--theme-red); background: var(--theme-red-bg); }
 .ip-api-pill[data-state="expiring"] { color: var(--theme-orange); background: var(--theme-orange-bg); }
 .ip-api-masked { color: var(--ip-muted); font-size: 14px; letter-spacing: .08em; }
+.ip-api-token { display: inline-block; max-width: 180px; overflow-wrap: anywhere; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.ip-api-copy { display: inline-flex; margin-left: 5px; padding: 3px; border: 0; color: var(--ip-muted); background: transparent; cursor: pointer; vertical-align: middle; }
+.ip-api-copy:hover { color: var(--theme-accent); }
+.ip-api-expiry.ok { color: var(--theme-green); }
+.ip-api-expiry.warning { color: var(--theme-orange); }
+.ip-api-expiry.expired { color: var(--theme-red); }
 
 .ip-api-toggle {
   display: inline-flex;

@@ -104,7 +104,7 @@
           <tr id="ip-vps-{{s.id}}" class="ip-api-row" tabindex="-1"
               data-server="{{s.id}}" data-name="{{s.name}}" data-ip="{{s.ip}}" data-local="{{s.local or '__none'}}"
               data-provider="{{s.provider}}" data-state="{{s.api_state}}" data-auto="{{'on' if s.auto else 'off'}}"
-              data-issued="{{s.issued_on}}" data-token-saved="{{'yes' if s.token_saved else 'no'}}"
+              data-issued="{{s.issued_on}}" data-token-saved="{{'yes' if s.token_saved else 'no'}}" data-token="{{s.token}}"
               data-config-url="{{url_for('ip_change_settings', server_id=s.id)}}"
               data-change-url="{{url_for('ip_change_request', server_id=s.id)}}"
               data-history-url="{{url_for('ip_change_history', server_id=s.id)}}">
@@ -121,9 +121,9 @@
             </th>
             <td data-label="IPv4" class="ip-api-address">{{s.ip or '—'}}</td>
             <td data-label="Provider">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}</td>
-            <td data-label="Token">{% if s.token_saved %}<span class="ip-api-masked" aria-label="Token đã lưu" title="Token đã lưu">••••••</span>{% else %}—{% endif %}</td>
+            <td data-label="Token">{% if s.token_saved %}<span class="ip-api-token" data-token="{{s.token}}">{{s.token}}</span><button type="button" class="ip-api-copy" data-copy-token="{{s.token}}" title="Sao chép API Token" aria-label="Sao chép API Token">{{icon('copy')}}</button>{% else %}—{% endif %}</td>
             <td data-label="Trạng thái API"><span class="ip-api-pill" data-state="{{s.api_state}}">{{api_labels[s.api_state]}}</span></td>
-            <td data-label="Hạn dự kiến" class="ip-api-expiry">{% if s.expiry %}{{s.expiry}}{% elif s.token_saved %}<span title="Cần xác nhận ngày tạo Token">Chưa rõ</span>{% else %}—{% endif %}</td>
+            <td data-label="Hạn dự kiến" class="ip-api-expiry {{s.expiry_class}}">{% if s.expiry %}<span>{{s.expiry}}</span> · <span>{{s.expiry_days}} ngày</span>{% elif s.token_saved %}<span title="Key cũ chưa có thời hạn">Chưa rõ</span>{% else %}—{% endif %}</td>
             <td data-label="Auto">
               <form method="post" action="{{url_for('ip_change_auto')}}">
                 <input type="hidden" name="csrf_token" value="{{csrf}}"><input type="hidden" name="server_id" value="{{s.id}}">
@@ -191,7 +191,7 @@
         <p class="ip-api-target" data-target></p>
         <input type="hidden" name="csrf_token" value="{{csrf}}">
         <label>Provider <select name="ip_change_provider"><option value="">Tắt provider</option><option value="lala.gg">lala.gg</option></select></label>
-        <label>API Token <input type="password" name="ip_change_token" autocomplete="new-password" maxlength="4096"></label>
+        <label>API Token <input type="text" name="ip_change_token" autocomplete="off" maxlength="4096"><button type="button" class="ip-api-copy" data-copy-input title="Sao chép API Token" aria-label="Sao chép API Token">{{icon('copy')}}</button></label>
         <label>Ngày tạo Token đã xác nhận <input type="date" name="ip_change_token_issued_on" max="{{today}}"></label>
         <small data-existing-date hidden></small>
         <small>Chỉ nhập ngày tạo chính xác. Khi thay Token, ngày cũ được bỏ.</small>
@@ -223,7 +223,7 @@
         <option value="">Chọn VPS</option>
         {% for s in ip_servers %}<option value="{{s.id}}">{{s.name}} · #{{s.id}}{% if s.ip %} · {{s.ip}}{% endif %}</option>{% endfor %}
       </select></label>
-      <label>API Token <input type="password" name="token" autocomplete="new-password" maxlength="4096" required></label>
+      <label>API Token <input type="text" name="token" autocomplete="off" maxlength="4096" required><button type="button" class="ip-api-copy" data-copy-input title="Sao chép API Token" aria-label="Sao chép API Token">{{icon('copy')}}</button></label>
       <label>Ngày tạo Token <input type="date" name="issued_on" max="{{today}}"></label>
       <button type="button" class="ip-api-icon-button" data-remove-row aria-label="Xóa dòng">{{icon('close')}}</button>
     </div>

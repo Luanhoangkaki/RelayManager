@@ -103,6 +103,7 @@
       form.action = row.dataset.configUrl;
       form.elements.ip_change_provider.value = row.dataset.provider;
       form.elements.ip_change_token.placeholder = row.dataset.tokenSaved === 'yes' ? 'Đã lưu · nhập để thay' : 'Nhập API Token';
+      form.elements.ip_change_token.value = row.dataset.token || '';
       form.elements.ip_change_auto_enabled.checked = row.dataset.auto === 'on';
       const dateNote = dialog.querySelector('[data-existing-date]');
       dateNote.hidden = !row.dataset.issued;
@@ -179,6 +180,23 @@
     } catch (error) {
       if (error.name !== 'AbortError') events.textContent = 'Không tải được lịch sử đổi IPv4.';
     }
+  }
+
+  async function copyToken(value, button) {
+    try {
+      await navigator.clipboard.writeText(value);
+      const old = button.title;
+      button.title = 'Đã sao chép';
+      setTimeout(() => { button.title = old; }, 1200);
+    } catch (_) {
+      button.title = 'Không thể sao chép';
+    }
+  }
+  for (const button of page.querySelectorAll('[data-copy-token]')) {
+    button.addEventListener('click', () => copyToken(button.dataset.copyToken, button));
+  }
+  for (const button of page.querySelectorAll('[data-copy-input]')) {
+    button.addEventListener('click', () => copyToken(button.previousElementSibling.value, button));
   }
 
   for (const row of rows) {
