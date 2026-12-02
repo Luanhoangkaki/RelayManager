@@ -57,8 +57,8 @@ def _is_ipv4(ip):
 
 
 def token_expiry(row):
-    # v90 dates were derived from the time the credential was saved.
-    return _parse(row["ip_change_token_expires_at"]) if row["ip_change_token_issued_on"] else None
+    # Explicit issue dates and local save-time estimates are both persisted.
+    return _parse(row["ip_change_token_expires_at"]) if row["ip_change_token_expires_at"] else None
 
 
 def vietnam_day_bounds(day):
