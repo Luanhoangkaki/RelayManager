@@ -15,6 +15,7 @@
   const config = page.querySelector('#ip-api-config');
   const confirmation = page.querySelector('#ip-api-confirm');
   const rowLimit = 50;
+  const resizeStorageKey = 'relay-manager.ip-api-config-size.v1';
   const autoLimit = Number(page.dataset.autoLimit);
   const serverStart = Date.parse(page.dataset.serverNow);
   const midnight = Date.parse(page.dataset.midnight);
@@ -103,7 +104,11 @@
       form.action = row.dataset.configUrl;
       form.elements.ip_change_provider.value = row.dataset.provider;
       form.elements.ip_change_token.placeholder = row.dataset.tokenSaved === 'yes' ? 'Đã lưu · nhập để thay' : 'Nhập API Token';
-      form.elements.ip_change_token.value = row.dataset.token || '';
+      form.elements.ip_change_token.value = '';
+      fetch(row.dataset.configUrl.replace('/settings', '/token'), {cache: 'no-store', credentials: 'same-origin'})
+        .then(response => response.ok ? response.json() : Promise.reject(new Error('token unavailable')))
+        .then(data => { if (config.open) form.elements.ip_change_token.value = data.token || ''; })
+        .catch(() => { form.elements.ip_change_token.value = ''; });
       form.elements.ip_change_auto_enabled.checked = row.dataset.auto === 'on';
       const dateNote = dialog.querySelector('[data-existing-date]');
       dateNote.hidden = !row.dataset.issued;
@@ -112,8 +117,57 @@
     } else {
       form.action = row.dataset.changeUrl;
     }
+    if (dialog === config) restoreDialogSize();
     dialog.showModal();
+    if (dialog === config) requestAnimationFrame(clampDialogSize);
   }
+
+  function clampDialogSize() {
+    const rect = config.getBoundingClientRect();
+    const width = Math.min(Math.max(rect.width, 360), window.innerWidth - 24);
+    const height = Math.min(Math.max(rect.height, 260), window.innerHeight - 24);
+    config.style.width = width + 'px';
+    config.style.height = height + 'px';
+  }
+
+  function restoreDialogSize() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(resizeStorageKey) || 'null');
+      if (saved && Number.isFinite(saved.width) && Number.isFinite(saved.height)) {
+        config.style.width = saved.width + 'px';
+        config.style.height = saved.height + 'px';
+      }
+    } catch (_) {}
+  }
+
+  let resizeFrame;
+  const resizeObserver = new ResizeObserver(() => {
+    cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      if (!config.open) return;
+      clampDialogSize();
+      try {
+        const rect = config.getBoundingClientRect();
+        localStorage.setItem(resizeStorageKey, JSON.stringify({width: Math.round(rect.width), height: Math.round(rect.height)}));
+      } catch (_) {}
+    });
+  });
+  resizeObserver.observe(config);
+  const resizeHandle = config.querySelector('[data-resize-handle]');
+  let resizeStart;
+  resizeHandle.addEventListener('pointerdown', event => {
+    event.preventDefault();
+    resizeStart = {x: event.clientX, y: event.clientY, width: config.offsetWidth, height: config.offsetHeight};
+    resizeHandle.setPointerCapture(event.pointerId);
+  });
+  resizeHandle.addEventListener('pointermove', event => {
+    if (!resizeStart) return;
+    config.style.width = Math.min(Math.max(resizeStart.width + event.clientX - resizeStart.x, 360), window.innerWidth - 24) + 'px';
+    config.style.height = Math.min(Math.max(resizeStart.height + event.clientY - resizeStart.y, 260), window.innerHeight - 24) + 'px';
+  });
+  resizeHandle.addEventListener('pointerup', () => { resizeStart = null; });
+  resizeHandle.addEventListener('pointercancel', () => { resizeStart = null; });
+  window.addEventListener('resize', () => { if (config.open) clampDialogSize(); });
 
   function updateQuotas() {
     const now = serverStart + performance.now() - clientStart;

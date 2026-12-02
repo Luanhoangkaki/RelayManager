@@ -224,7 +224,7 @@ body.dark .ip-api-kpi[data-tone="cyan"] { --tile: #103f50; --tile-ink: #a0e9ff; 
 .ip-api-pill[data-state="valid"] { color: var(--theme-green); background: var(--theme-green-bg); }
 .ip-api-pill:is([data-state="error"], [data-state="expired"]) { color: var(--theme-red); background: var(--theme-red-bg); }
 .ip-api-pill[data-state="expiring"] { color: var(--theme-orange); background: var(--theme-orange-bg); }
-.ip-api-masked { color: var(--ip-muted); font-size: 14px; letter-spacing: .08em; }
+.ip-api-masked { display: inline-block; max-width: 100%; overflow: hidden; white-space: nowrap; color: var(--ip-muted); font-size: 14px; letter-spacing: .08em; }
 .ip-api-token { display: inline-block; max-width: 180px; overflow-wrap: anywhere; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .ip-api-copy { display: inline-flex; margin-left: 5px; padding: 3px; border: 0; color: var(--ip-muted); background: transparent; cursor: pointer; vertical-align: middle; }
 .ip-api-copy:hover { color: var(--theme-accent); }
@@ -314,15 +314,28 @@ body.dark .ip-api-auto-usage[data-used="6"] { --ip-quota-fill: #ff637c; }
   border-radius: 16px;
   background: var(--ip-surface);
   color: var(--ip-text);
-  box-shadow: 0 14px 56px rgb(0 10 35 / 34%);
+  position: relative;
+  resize: both;
+  overflow: hidden;
+  min-width: min(360px, calc(100% - 24px));
+  min-height: 260px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
 }
-.ip-api-dialog.wide { width: min(760px, calc(100% - 24px)); }
+.ip-api-dialog { display: none; flex-direction: column; }
+.ip-api-dialog[open] { display: flex; }
+.ip-api-dialog[data-resizable] { resize: none; }
+.ip-api-resize-handle { position: absolute; right: 4px; bottom: 4px; width: 16px; height: 16px; cursor: nwse-resize; opacity: .7; background: linear-gradient(135deg, transparent 0 42%, var(--ip-muted) 43% 49%, transparent 50% 62%, var(--ip-muted) 63% 69%, transparent 70%); }
+.ip-api-resize-handle:hover { opacity: 1; }
+
 .ip-api-dialog::backdrop { background: rgb(0 12 35 / 57%); }
 .ip-api-dialog :is(header, footer) { display: flex; align-items: center; gap: 8px; padding: 12px 17px; background: var(--ip-raised); }
+.ip-api-dialog form { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
 .ip-api-dialog header { justify-content: space-between; border-bottom: 1px solid var(--ip-line); }
+.ip-api-dialog > form { grid-row: auto; }
 .ip-api-dialog header h2 { font-size: 19px; }
-.ip-api-dialog footer { justify-content: flex-end; border-top: 1px solid var(--ip-line); }
-.ip-api-dialog-body { display: grid; gap: 12px; padding: 16px 17px; }
+.ip-api-dialog footer { justify-content: flex-end; flex: 0 0 auto; border-top: 1px solid var(--ip-line); }
+.ip-api-dialog-body { display: grid; gap: 12px; padding: 16px 17px; overflow: auto; min-height: 0; }
 .ip-api-dialog-body > :is(small, p) { color: var(--ip-muted); line-height: 1.45; }
 .ip-api-dialog-body .ip-api-target { color: var(--ip-text); font-size: 15px; font-weight: 800; overflow-wrap: anywhere; }
 .ip-api-dialog-body label { display: grid; gap: 5px; min-width: 0; color: var(--ip-text); font-size: 13px; font-weight: 650; }

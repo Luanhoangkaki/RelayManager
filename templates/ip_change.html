@@ -104,7 +104,7 @@
           <tr id="ip-vps-{{s.id}}" class="ip-api-row" tabindex="-1"
               data-server="{{s.id}}" data-name="{{s.name}}" data-ip="{{s.ip}}" data-local="{{s.local or '__none'}}"
               data-provider="{{s.provider}}" data-state="{{s.api_state}}" data-auto="{{'on' if s.auto else 'off'}}"
-              data-issued="{{s.issued_on}}" data-token-saved="{{'yes' if s.token_saved else 'no'}}" data-token="{{s.token}}"
+              data-issued="{{s.issued_on}}" data-token-saved="{{'yes' if s.token_saved else 'no'}}"
               data-config-url="{{url_for('ip_change_settings', server_id=s.id)}}"
               data-change-url="{{url_for('ip_change_request', server_id=s.id)}}"
               data-history-url="{{url_for('ip_change_history', server_id=s.id)}}">
@@ -121,7 +121,7 @@
             </th>
             <td data-label="IPv4" class="ip-api-address">{{s.ip or '—'}}</td>
             <td data-label="Provider">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}</td>
-            <td data-label="Token">{% if s.token_saved %}<span class="ip-api-token" data-token="{{s.token}}">{{s.token}}</span><button type="button" class="ip-api-copy" data-copy-token="{{s.token}}" title="Sao chép API Token" aria-label="Sao chép API Token">{{icon('copy')}}</button>{% else %}—{% endif %}</td>
+            <td data-label="Token">{% if s.token_saved %}<span class="ip-api-masked" aria-label="Token đã lưu" title="Token đã lưu">********</span>{% else %}—{% endif %}</td>
             <td data-label="Trạng thái API"><span class="ip-api-pill" data-state="{{s.api_state}}">{{api_labels[s.api_state]}}</span></td>
             <td data-label="Hạn dự kiến" class="ip-api-expiry {{s.expiry_class}}">{% if s.expiry %}<span>{{s.expiry}}</span> · <span>{{s.expiry_days}} ngày</span>{% elif s.token_saved %}<span title="Key cũ chưa có thời hạn">Chưa rõ</span>{% else %}—{% endif %}</td>
             <td data-label="Auto">
@@ -184,7 +184,7 @@
 
   <aside class="ip-api-verification">{{icon('info')}}<p>LaLa chưa có phương thức kiểm tra Token độc lập được xác minh. Trạng thái API dựa trên phản hồi của tác vụ đổi IPv4. Hạn 90 ngày là dự kiến và chỉ tính khi đã xác nhận ngày tạo Token.</p></aside>
 
-  <dialog class="ip-api-dialog" id="ip-api-config" aria-labelledby="ip-api-config-title">
+  <dialog class="ip-api-dialog" id="ip-api-config" aria-labelledby="ip-api-config-title" data-resizable>
     <header><h2 id="ip-api-config-title">Cấu hình API</h2><button type="button" class="ip-api-icon-button" data-close aria-label="Đóng">{{icon('close')}}</button></header>
     <form method="post">
       <div class="ip-api-dialog-body">
@@ -200,6 +200,7 @@
       </div>
       <footer><button type="button" class="ip-api-button" data-close>Hủy</button><button class="ip-api-button primary">Lưu cấu hình</button></footer>
     </form>
+    <span class="ip-api-resize-handle" data-resize-handle aria-hidden="true"></span>
   </dialog>
 
   <dialog class="ip-api-dialog wide" id="ip-api-assignment" aria-labelledby="ip-api-assignment-title">

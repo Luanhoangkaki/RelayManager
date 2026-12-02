@@ -7205,7 +7205,6 @@ def ip_change_page():
             local=(row["local_code"] or "").strip().upper(),
             actual=(row["actual_location_code"] or "").strip().upper(),
             provider=_ip_change_provider(row["ip_change_provider"]),
-            token=(decrypt_text(row["ip_change_token_enc"]) if row["ip_change_token_enc"] else ""),
             token_saved=bool(row["ip_change_token_enc"]), api_state=state,
             issued_on=row["ip_change_token_issued_on"] or "",
             expiry=expiry.astimezone(IP_CHANGE_TIMEZONE).strftime("%d/%m/%Y") if expiry else "",
@@ -7313,6 +7312,20 @@ def _ip_change_save(conn, row, provider, token, issued_on, auto):
         (provider, int(auto), encrypt_text(token) if replace_token else current_cipher, created, expires, issued,
          0 if replace_token else row["ip_change_token_rejected"],
          None if replace_token else row["ip_change_token_verified_at"], status, status, row["id"]))
+
+
+@app.get("/servers/<int:server_id>/ip-change/token")
+@login_required
+def ip_change_token(server_id):
+    if current_user.id != "admin":
+        abort(403)
+    with closing(db()) as conn:
+        row = conn.execute("SELECT ip_change_token_enc FROM servers WHERE id=?", (server_id,)).fetchone()
+    if row is None:
+        abort(404)
+    token = decrypt_text(row["ip_change_token_enc"]) if row["ip_change_token_enc"] else ""
+    return Response(json.dumps({"token": token}), mimetype="application/json",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.post("/servers/<int:server_id>/ip-change/settings")
