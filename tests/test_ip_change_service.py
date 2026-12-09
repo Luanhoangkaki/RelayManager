@@ -1,0 +1,655 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+import ast
+import hashlib
+import re
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+from threading import Event
+
+import pytest
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "preview/v90-codex"))
+from staging_runtime import ROOT, archive_v89, load_panel, mock_response, prepare_runtime, seed_server
+from app import ip_change_service as service
+from app.ip_change_providers import LALA_API_URL
+from updater import deploy
+
+
+class Scenario:
+    def __init__(self, panel, password):
+        self.panel = panel
+        self.password = password
+        self.id, self.uuid, self.agent_token = seed_server(panel)
+        self.token = secrets.token_urlsafe(32)
+        self.client = panel.app.test_client()
+        self.client.post("/login", data={"username": "admin", "password": password})
+        assert self.client.get("/ip-change").status_code == 200
+        with self.client.session_transaction() as session:
+            self.csrf = session["ip_change_csrf"]
+        self.path = f"/servers/{self.id}/ip-change"
+        self.calls = []
+        self.responses = []
+
+    def http(self, _session, method, url, **kwargs):
+        assert url == LALA_API_URL or url.startswith(LALA_API_URL + "?id=")
+        self.calls.append((method, url, kwargs))
+        result = self.responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        if callable(result):
+            return result()
+        return result
+
+    def configure(self, *, provider="lala.gg", token=None, auto=False):
+        data = {"csrf_token": self.csrf, "ip_change_provider": provider, "ip_change_token": token or ""}
+        if auto:
+            data["ip_change_auto_enabled"] = "on"
+        return self.client.post(self.path + "/settings", data=data)
+
+    def request(self, confirm=True):
+        return self.client.post(self.path + "/request", data={
+            "csrf_token": self.csrf, "confirm_downtime": "yes" if confirm else "",
+        })
+
+    def row(self):
+        with closing(self.panel.db()) as conn:
+            return conn.execute("SELECT * FROM servers WHERE id=?", (self.id,)).fetchone()
+
+    def update(self, sql, *args):
+        with closing(self.panel.db()) as conn, conn:
+            conn.execute(f"UPDATE servers SET {sql} WHERE id=?", (*args, self.id))
+
+    def run(self):
+        service._worker_cycle(self.panel)
+        return self.row()["ip_change_status"]
+
+    def history(self):
+        return self.client.get(self.path + "/history").json["history"]
+
+    def heartbeat(self, ip="203.0.113.12", *, remote=None, **extra):
+        payload = dict(server_uuid=self.uuid, ip=ip, ipv6="2001:db8:1::12", local_hint="JP", **extra)
+        return self.client.post("/api/v1/heartbeat", json=payload,
+                                headers={"Authorization": "Bearer " + self.agent_token},
+                                environ_overrides={"REMOTE_ADDR": remote} if remote else None)
+
+    def probe(self, reachable):
+        return self.client.post("/api/v1/probe/report", json={
+            "server_uuid": self.uuid, "reachable": reachable, "selected_port": 443,
+        }, headers={"Authorization": "Bearer " + self.panel.load_probe_token()})
+
+
+@pytest.fixture
+def scenario(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "wake_worker", lambda *args, **kwargs: None)
+    password = prepare_runtime(tmp_path, checks=True)
+    panel = load_panel(tmp_path)
+    case = Scenario(panel, password)
+    monkeypatch.setattr(requests.sessions.Session, "request",
+                        lambda session, method, url, **kw: case.http(session, method, url, **kw))
+    return case
+
+
+def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    assert s.request().status_code == 302
+    assert s.row()["ip_change_status"] == "PENDING"
+    queued_key = s.row()["ip_change_idempotency_key"]
+    s.responses.extend([
+        mock_response(body={"ok": True, "job": "mock / job"}),
+        mock_response(body={"ok": True, "job": {"status": "completed", "ip": "192.0.2.1"},
+                            "status": "failed"}),
+    ])
+    assert s.run() == "POLLING"
+    assert s.calls[0][2]["headers"]["Idempotency-Key"] == queued_key
+    assert s.calls[0][2]["timeout"] == 8
+    assert s.calls[0][2]["allow_redirects"] is False
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.calls[1][1].endswith("?id=mock%20%2F%20job")
+    assert s.row()["current_ip"] == "203.0.113.11"
+    assert s.request().status_code == 302
+    assert s.heartbeat().json["ip_changed"]
+    assert s.run() == "VERIFIED_PENDING_DNS"
+    assert s.run() == "VERIFIED_PENDING_DNS"
+    assert s.row()["china_status"] == "UNKNOWN"
+    assert s.probe(True).json["china_status"] == "OK"
+    assert s.run() == "VERIFIED"
+    assert [r["status"] for r in s.history()] == [
+        "VERIFIED", "VERIFIED_PENDING_DNS", "NEEDS_VERIFICATION", "POLLING", "SUBMITTING", "PENDING",
+    ]
+    assert [call[0] for call in s.calls] == ["POST", "GET"]
+
+
+@pytest.mark.parametrize("reply", [
+    {"ok": True, "job": {"id": "job-object", "status": "completed"}},
+    {"ok": True}, {"ok": True, "job": None}, {"ok": True, "job": True},
+    {"ok": "false", "job": "invalid-envelope"}, ["not-an-envelope"],
+])
+def test_ambiguous_post_stays_reserved(scenario, reply):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(body=reply))
+    assert s.run() == "NEEDS_VERIFICATION"
+    key = s.row()["ip_change_idempotency_key"]
+    s.request()  # Inside the verification window a manual click stays reserved.
+    assert s.row()["ip_change_status"] == "NEEDS_VERIFICATION"
+    s.update("ip_change_last_request_at=?", "2000-01-01T00:00:00+00:00")
+    s.configure(auto=True)
+    s.probe(False)
+    # Auto never re-posts an unconfirmed change, however old it is.
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.row()["ip_change_provider_job_id"] is None
+    assert s.row()["ip_change_idempotency_key"] == key
+    assert len(s.calls) == 1
+
+
+def _pending_messages(s):
+    with closing(s.panel.db()) as conn:
+        return [r["message"] for r in conn.execute(
+            "SELECT message FROM ip_change_history WHERE server_id=? AND status='PENDING' ORDER BY id", (s.id,))]
+
+
+def test_manual_supersedes_stale_verification_only_after_fresh_heartbeat(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(body={"ok": True}))
+    assert s.run() == "NEEDS_VERIFICATION"
+    first_key = s.row()["ip_change_idempotency_key"]
+    s.update("ip_change_last_request_at=?,status='OFFLINE'", "2000-01-01T00:00:00+00:00")
+    s.request()  # VPS not back yet: the provider may still be rebooting it.
+    assert s.row()["ip_change_status"] == "NEEDS_VERIFICATION"
+    s.update("status='ONLINE',last_seen=?", "1999-12-31T00:00:00+00:00")
+    s.request()  # No heartbeat since the ambiguous POST.
+    assert s.row()["ip_change_status"] == "NEEDS_VERIFICATION"
+    assert s.row()["ip_change_idempotency_key"] == first_key
+    s.update("last_seen=?", datetime.now(timezone.utc).isoformat())
+    assert s.request().status_code == 302
+    row = s.row()
+    assert row["ip_change_status"] == "PENDING" and row["ip_change_mode"] == "manual"
+    assert row["ip_change_idempotency_key"] != first_key
+    assert "ngừng chờ xác minh" in _pending_messages(s)[-1]
+    s.request()  # A duplicate click while queued must not queue a second change.
+    assert s.row()["ip_change_idempotency_key"] == row["ip_change_idempotency_key"]
+    s.responses.append(mock_response(body={"ok": True, "job": "manual-job"}))
+    assert s.run() == "POLLING"
+    assert s.calls[-1][2]["headers"]["Idempotency-Key"] == row["ip_change_idempotency_key"]
+    assert len(s.calls) == 2
+
+
+def test_manual_allowed_when_auto_quota_full_and_auto_on(scenario):
+    s = scenario
+    s.configure(token=s.token, auto=True)
+    now = datetime.now(timezone.utc)
+    lock = (now + timedelta(hours=20)).isoformat()
+    with closing(s.panel.db()) as conn, conn:
+        for i in range(service.AUTO_LIMIT):
+            conn.execute("INSERT INTO ip_change_attempts VALUES (?,?,?,?)",
+                         (s.id, f"auto-{i}", "auto", (now - timedelta(hours=1, minutes=i)).isoformat()))
+    # The sixth Auto change ended unconfirmed, then the VPS came back on the old IPv4.
+    s.update("ip_change_auto_enabled=1,ip_change_auto_locked_until=?,ip_change_status='NEEDS_VERIFICATION',"
+             "ip_change_mode='auto',ip_change_idempotency_key='auto-5',ip_change_last_request_at=?,last_seen=?",
+             lock, (now - timedelta(minutes=30)).isoformat(), now.isoformat())
+    row = s.row()
+    with closing(s.panel.db()) as conn:
+        assert service._auto_used(conn, s.id, now) == service.AUTO_LIMIT
+    assert service.request_problem(row, now)  # Auto path stays strict.
+    assert not service.request_problem(row, now, manual=True)
+    page = s.client.get("/ip-change").text
+    assert re.search(r'data-change title="Đổi IPv4 thủ công"\s+aria-label="Đổi IPv4 thủ công Relay SG 01"\s*>', page)
+    s.request()
+    row = s.row()
+    assert row["ip_change_status"] == "PENDING" and row["ip_change_mode"] == "manual"
+    assert row["ip_change_auto_enabled"] == 1  # Auto does not have to be switched off.
+    s.responses.append(mock_response(body={"ok": True, "job": "manual-full"}))
+    assert s.run() == "POLLING"
+    row = s.row()
+    assert row["ip_change_auto_locked_until"] == lock  # Manual never resets or extends the Auto lock.
+    with closing(s.panel.db()) as conn:
+        assert service._auto_used(conn, s.id, datetime.now(timezone.utc)) == service.AUTO_LIMIT
+        modes = [r["mode"] for r in conn.execute(
+            "SELECT mode FROM ip_change_attempts WHERE server_id=?", (s.id,))]
+    assert modes.count("manual") == 1 and modes.count("auto") == service.AUTO_LIMIT
+    assert [r["status"] for r in s.history()][:3] == ["POLLING", "SUBMITTING", "PENDING"]
+    assert len(s.calls) == 1
+
+
+@pytest.mark.parametrize("state", service.RUNNING_STATES)
+def test_manual_blocked_while_change_really_running(scenario, state):
+    s = scenario
+    s.configure(token=s.token)
+    s.update("ip_change_status=?,ip_change_mode='auto',ip_change_idempotency_key='busy',"
+             "ip_change_last_request_at='2000-01-01T00:00:00+00:00'", state)
+    s.request()
+    row = s.row()
+    assert row["ip_change_status"] == state and row["ip_change_idempotency_key"] == "busy"
+    assert s.calls == []
+
+
+def test_manual_needs_verification_missing_or_invalid_timestamp_fails_closed(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    now = datetime.now(timezone.utc)
+    for last_request, last_seen in ((None, now.isoformat()),
+                                    ("not-a-date", now.isoformat()),
+                                    ("2000-01-01T00:00:00+00:00", None),
+                                    ("2000-01-01T00:00:00+00:00", "not-a-date")):
+        s.update("ip_change_status='NEEDS_VERIFICATION',status='ONLINE',"
+                 "ip_change_last_request_at=?,last_seen=?",
+                 last_request, last_seen)
+        assert service.request_problem(s.row(), now, manual=True)
+        response = s.request()
+        assert response.status_code == 302
+        assert s.row()["ip_change_status"] == "NEEDS_VERIFICATION"
+    assert s.calls == []
+
+
+def test_manual_after_verified_pending_dns_respects_cooldown(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    now = datetime.now(timezone.utc)
+    s.update("ip_change_status='VERIFIED_PENDING_DNS',ip_change_mode='auto',ip_change_last_request_at=?",
+             (now - timedelta(minutes=2)).isoformat())
+    s.request()  # Five-minute cooldown between two requests still applies.
+    assert s.row()["ip_change_status"] == "VERIFIED_PENDING_DNS"
+    s.update("ip_change_last_request_at=?", (now - timedelta(minutes=6)).isoformat())
+    s.request()
+    assert s.row()["ip_change_status"] == "PENDING" and s.row()["ip_change_mode"] == "manual"
+    assert s.calls == []
+
+
+@pytest.mark.parametrize("result", [
+    requests.Timeout(), requests.ConnectionError(), mock_response(500), mock_response(307), mock_response(408),
+])
+def test_ambiguous_transport_is_never_reposted(scenario, result):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(result)
+    assert s.run() == "NEEDS_VERIFICATION"
+    s.request()
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert len(s.calls) == 1
+
+
+@pytest.mark.parametrize("header, minimum", [
+    (None, 300), ("15", 300), ("600", 600),
+    (format_datetime(datetime.now(timezone.utc) + timedelta(minutes=30), usegmt=True), 1750),
+])
+def test_rate_limit_and_cooldown(scenario, header, minimum):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(429, headers={"Retry-After": header} if header else None))
+    assert s.run() == "RETRY_WAIT"
+    retry = datetime.fromisoformat(s.row()["ip_change_retry_after"])
+    assert (retry - datetime.now(timezone.utc)).total_seconds() >= minimum - 1
+    s.update("ip_change_last_request_at=?", "2000-01-01T00:00:00+00:00")
+    s.request()
+    assert s.run() == "RETRY_WAIT"
+    s.update("ip_change_retry_after=?", "2000-01-01T00:00:00+00:00")
+    s.request()
+    assert s.row()["ip_change_status"] == "PENDING"
+
+
+def test_atomic_pair_and_heartbeat_during_slow_http(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    entered = Event()
+    unblock = Event()
+
+    def slow_response():
+        entered.set()
+        assert unblock.wait(5)
+        return mock_response(body={"ok": True, "job": "slow"})
+
+    def request_from_other_client():
+        client = s.panel.app.test_client()
+        client.post("/login", data={"username": "admin", "password": s.password})
+        with client.session_transaction() as session:
+            session["ip_change_csrf"] = s.csrf
+        return client.post(s.path + "/request", data={"csrf_token": s.csrf, "confirm_downtime": "yes"})
+
+    s.responses.append(slow_response)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests_in_flight = [pool.submit(request_from_other_client) for _ in range(2)]
+        assert all(future.result(5).status_code == 302 for future in requests_in_flight)
+        worker = pool.submit(s.run)
+        try:
+            assert entered.wait(5)
+            assert s.row()["ip_change_status"] == "SUBMITTING"
+            assert s.heartbeat().status_code == 200
+            assert s.row()["ip_change_seen_ip"] == "203.0.113.12"
+            assert s.request().status_code == 302
+        finally:
+            unblock.set()
+        assert worker.result(5) == "POLLING"
+    assert s.run() == "VERIFIED_PENDING_DNS"
+    assert [e["status"] for e in s.history()].count("SUBMITTING") == 1
+    assert [e["status"] for e in s.history()].count("PENDING") == 1
+    assert len(s.calls) == 1
+
+
+def test_real_process_exit_after_claim(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    runtime = Path(s.panel.APP_DIR)
+    script = """
+import os
+from pathlib import Path
+import sys
+import requests
+from staging_runtime import load_panel, ip_change_service
+panel = load_panel(Path(sys.argv[1]))
+def stop_during_post(self, method, url, **kwargs):
+    assert method == "POST"
+    os._exit(23)
+requests.sessions.Session.request = stop_during_post
+ip_change_service._worker_cycle(panel)
+"""
+    process = subprocess.run([sys.executable, "-X", "utf8", "-c", script, str(runtime)],
+                             cwd=ROOT / "preview/v90-codex", timeout=12)
+    assert process.returncode == 23
+    assert s.row()["ip_change_status"] == "SUBMITTING"
+    assert s.run() == "NEEDS_VERIFICATION"
+    s.request()
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert len(s.calls) == 0
+
+
+def test_resumes_persisted_pending_and_poll_retry(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.panel = load_panel(Path(s.panel.APP_DIR))
+    s.responses.extend([mock_response(202, {"ok": True, "job": 98}, {"Retry-After": "30"}),
+                        mock_response(429, headers={"Retry-After": "420"}),
+                        mock_response(body={"ok": True, "job": {"state": "completed"}})])
+    assert s.run() == "POLLING"
+    assert s.run() == "POLLING"
+    assert len(s.calls) == 1
+    s.update("ip_change_retry_after=?", "2000-01-01T00:00:00+00:00")
+    assert s.run() == "POLLING"
+    s.run()
+    assert len(s.calls) == 2
+    s.update("ip_change_retry_after=?", "2000-01-01T00:00:00+00:00")
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert [call[0] for call in s.calls] == ["POST", "GET", "GET"]
+
+
+def test_worker_election_and_failover_from_panel_health(scenario):
+    runtime = scenario.panel.APP_DIR
+    script = """
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sys
+from staging_runtime import load_panel, ip_change_service
+panel = load_panel(Path(sys.argv[1]))
+with ThreadPoolExecutor(max_workers=2) as pool:
+    results = list(pool.map(lambda _: panel.app.test_client().get('/api/version').status_code, range(2)))
+assert results == [200, 200]
+from threading import enumerate
+print(sum(thread.name == 'ip-change' for thread in enumerate()), flush=True)
+sys.stdin.readline()
+"""
+    args = [sys.executable, "-X", "utf8", "-c", script, runtime]
+    with subprocess.Popen(args, cwd=ROOT / "preview/v90-codex", stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8") as owner:
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                ready = pool.submit(owner.stdout.readline)
+                try:
+                    assert ready.result(timeout=12).strip() == "1"
+                except BaseException:
+                    owner.kill()
+                    raise
+            follower = subprocess.run(args, cwd=ROOT / "preview/v90-codex", input="\n",
+                                      capture_output=True, encoding="utf-8", timeout=12, check=True)
+            assert follower.stdout.strip() == "0"
+        finally:
+            if owner.poll() is None:
+                owner.stdin.write("\n")
+                owner.stdin.flush()
+                owner.wait(timeout=12)
+    assert owner.returncode == 0
+    resumed = subprocess.run(args, cwd=ROOT / "preview/v90-codex", input="\n",
+                             capture_output=True, encoding="utf-8", timeout=12, check=True)
+    assert resumed.stdout.strip() == "1"
+
+
+def test_legacy_probe_cannot_authorize_auto_even_after_ipv4_changes(scenario):
+    s = scenario
+    assert s.row()["ip_change_auto_enabled"] == 0
+    s.configure(token=s.token)
+    s.probe(False)
+    assert s.run() == "IDLE"
+    s.configure(auto=True)
+    s.heartbeat()
+    s.update("china_status='BLOCKED',china_last_check=?,ip_change_probe_ip=?", s.panel.utcnow(), "203.0.113.11")
+    assert s.run() == "IDLE"
+    s.update("ip_change_probe_ip=?,china_last_check=?", "203.0.113.12", "2000-01-01T00:00:00+00:00")
+    assert s.run() == "IDLE"
+    assert s.probe(False).json["china_status"] == "BLOCKED"
+    assert s.run() == "IDLE"
+    assert s.row()["ip_change_last_auto_at"] is None
+    assert not s.calls
+
+
+def test_ipv6_and_legacy_block_cannot_verify_or_trigger_post(scenario):
+    s = scenario
+    s.configure(token=s.token, auto=True)
+    s.update("china_status='BLOCKED',china_last_check=?,china_status_v6='BLOCKED'", s.panel.utcnow())
+    assert s.run() == "IDLE"
+    s.request()
+    s.responses.append(mock_response(body={"ok": True}))
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.heartbeat("2001:db8:2::11").status_code == 200
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.row()["ip_change_seen_ip"] is None
+
+
+def test_outbound_report_read_before_heartbeat_cannot_block_new_ipv4_for_auto(scenario, monkeypatch):
+    s = scenario
+    s.panel.save_settings({"china_probe_enabled": False, "china_target_pool_enabled": True,
+                           "china_target_fail_threshold": 1})
+    s.configure(token=s.token, auto=True)
+    read_old_row = Event()
+    resume_report = Event()
+    authorize = s.panel.authorized_agent_row
+
+    def delayed_authorize(server_uuid):
+        row = authorize(server_uuid)
+        read_old_row.set()
+        assert resume_report.wait(5)
+        return row
+
+    def report():
+        return s.panel.app.test_client().post("/api/v1/china-target/report", json={
+            "server_uuid": s.uuid, "family": "ipv4", "reachable": False,
+        }, headers={"Authorization": "Bearer " + s.agent_token})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s.panel, "authorized_agent_row", delayed_authorize)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            old_report = pool.submit(report)
+            try:
+                assert read_old_row.wait(5)
+                assert s.heartbeat().json["ip_changed"]
+            finally:
+                resume_report.set()
+            assert old_report.result(5).json["status"] == "BLOCKED"
+    assert s.row()["ip_change_outbound_ip"] == "203.0.113.11"
+    assert s.run() == "IDLE"
+    assert report().json["status"] == "BLOCKED"
+    assert s.row()["ip_change_outbound_ip"] == "203.0.113.12"
+    assert s.run() == "IDLE"
+    assert not s.calls
+
+
+def test_auth_csrf_confirmation_and_token_lifecycle(scenario):
+    s = scenario
+    anonymous = s.panel.app.test_client()
+    for action in ("settings", "request", "history"):
+        method = anonymous.get if action == "history" else anonymous.post
+        assert method(s.path + "/" + action).status_code == 302
+    assert s.client.post(s.path + "/settings").status_code == 403
+    assert s.client.post(s.path + "/request", data={"csrf_token": "é"}).status_code == 403
+    assert s.configure(token=s.token).status_code == 302
+    assert s.token not in s.row()["ip_change_token_enc"]
+    html = s.client.get("/servers").text
+    assert s.token not in html and s.row()["ip_change_token_enc"] not in html
+    assert 'type="password" name="ip_change_token"' not in html
+    management = s.client.get("/ip-change").text
+    assert s.token not in management and s.row()["ip_change_token_enc"] not in management
+    assert 'type="text" name="ip_change_token"' in management
+    token_response = s.client.get(f"{s.path}/token")
+    assert token_response.json["token"] == s.token
+    assert token_response.headers["Cache-Control"] == "no-store"
+    assert anonymous.get(f"{s.path}/token").status_code == 302
+    assert s.request(confirm=False).status_code == 302
+    assert s.history() == []
+    s.update("ip_change_token_issued_on=?,ip_change_token_expires_at=?", "1999-10-03", "2000-01-01T00:00:00+00:00")
+    s.request()
+    assert s.run() == "IDLE"
+    s.token = secrets.token_urlsafe(32)
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(401, {"secret": s.token}))
+    assert s.run() == "INVALID_TOKEN"
+    s.update("ip_change_last_request_at=?", "2000-01-01T00:00:00+00:00")
+    s.configure(auto=True)
+    s.probe(False)
+    s.request()
+    assert s.run() == "INVALID_TOKEN"
+    assert len(s.calls) == 1
+    s.configure(token=secrets.token_urlsafe(32))
+    assert s.row()["ip_change_status"] == "IDLE"
+    assert s.token not in str(s.history())
+    assert "no-store" in s.client.get(s.path + "/history").headers["Cache-Control"]
+    assert s.configure(provider="", auto=True).status_code == 302
+    assert s.row()["ip_change_auto_enabled"] == 0
+
+
+def test_echoed_token_never_becomes_job_id(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(body={"ok": True, "job": "echo " + s.token}))
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.token not in str(s.history())
+    assert s.row()["ip_change_provider_job_id"] is None
+
+
+def test_rejected_get_token_stays_disabled_after_ipv4_verification(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.extend([mock_response(body={"ok": True, "job": "job-a"}), mock_response(403)])
+    assert s.run() == "POLLING"
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.heartbeat().status_code == 200
+    assert s.run() == "VERIFIED_PENDING_DNS"
+    s.probe(True)
+    assert s.run() == "VERIFIED"
+    s.update("ip_change_last_request_at=?", "2000-01-01T00:00:00+00:00")
+    s.request()
+    assert s.run() == "VERIFIED"
+    s.configure(token=secrets.token_urlsafe(32))
+    s.request()
+    assert s.row()["ip_change_status"] == "PENDING"
+
+
+def test_v89_heartbeat_contract_traffic_quota_dns_and_local(scenario, monkeypatch):
+    s = scenario
+    assert s.client.get("/api/v1/china-target/config", query_string={"server_uuid": s.uuid},
+                        headers={"Authorization": "Bearer " + s.agent_token}).json["ok"]
+    terms = ["current_ipv6", "dns_family", "traffic_limit_override_gb", "group_name", "local_code"]
+    before = {key: s.row()[key] for key in terms}
+    dns_calls = []
+    monkeypatch.setattr(s.panel, "cloudflare_ready", lambda: True)
+    monkeypatch.setattr(s.panel, "sync_dns_for_server", lambda sid: dns_calls.append(sid))
+    assert s.heartbeat("203.0.113.11", traffic_raw_bytes=100).json["ipv6_changed"]
+    assert s.heartbeat(traffic_raw_bytes=2100).status_code == 200
+    assert s.row()["traffic_month_bytes"] == 2000
+    assert s.row()["actual_location_code"] == "JP"
+    assert s.row()["previous_ipv6"] == before.pop("current_ipv6")
+    assert {key: s.row()[key] for key in before} == before
+    assert dns_calls == [s.id, s.id]
+    assert s.history() == []
+
+
+def test_package_migration_and_updater_rollback(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "wake_worker", lambda *a, **kw: None)
+    old = tmp_path / "installed"
+    production = ("VERSION", "app", "updater", "templates", "static", "requirements.txt")
+    archive_v89(old, *production)
+
+    def monitor_definition(path):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        return ast.dump(next(node for node in tree.body
+                             if isinstance(node, ast.FunctionDef) and node.name == "monitor_cycle"))
+
+    assert monitor_definition(old / "app/main.py") == monitor_definition(ROOT / "app/main.py")
+    prepare = tmp_path / "fixture"
+    prepare_runtime(prepare, old)
+    baseline = load_panel(prepare, old)
+    sid, _, _ = seed_server(baseline, family="AAAA", local="HK")
+    with closing(baseline.db()) as conn:
+        before = dict(conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone())
+
+    staging = tmp_path / "source"
+    archive_v89(staging, *production)
+    changed = ("app/main.py", "app/china_probe.py", "app/ip_change_providers.py", "app/ip_change_service.py",
+               "templates/base.html", "templates/servers.html", "static/ip-change.css")
+    for name in changed:
+        (staging / name).write_bytes((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
+    archive = tmp_path / "candidate.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(staging, arcname="relay-manager")
+    unpack = tmp_path / "unpacked"
+    deploy.safe_extract_tarball(archive, unpack)
+    candidate = deploy.resolve_package_root(unpack)
+    files = deploy.list_package_files(candidate)
+    assert set(changed) <= set(files)
+    assert not any(name.startswith(("config/", "data/", "tests/", "preview/")) for name in files)
+    assert deploy.verify_package(candidate, "v8.9.9.89", "v8.9.9.88") == "v8.9.9.89"
+    assert deploy.check_compatibility(old, candidate)[0]
+    with pytest.raises(deploy.DeploymentError):
+        deploy.verify_package(candidate, "v8.9.9.89", "v8.9.9.89")
+
+    shutil.copytree(prepare / "config", old / "config")
+    shutil.copytree(prepare / "data", old / "data")
+    backup, manifest = deploy.create_backup(old, tmp_path / "backup", "v8.9.9.89",
+                                            "v8.9.9.89", files, hashlib.sha256(archive.read_bytes()).hexdigest())
+    deploy.deploy_package_files(candidate, files, old)
+    migrated = load_panel(old, old)
+    migrated.ensure_schema()
+    with closing(migrated.db()) as conn, conn:
+        row = dict(conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone())
+        assert row["ip_change_auto_enabled"] == 0
+        assert {key: row[key] for key in before} == before
+        conn.execute("UPDATE servers SET ip_change_token_enc=? WHERE id=?",
+                     (migrated.encrypt_text(secrets.token_urlsafe(24)), sid))
+    db_bytes = Path(migrated.DB_PATH).read_bytes()
+    callbacks = []
+    rolled_back, message = deploy._rollback(
+        old, backup, manifest, lambda cmd: callbacks.append(cmd), "mock-restart",
+        lambda version: version == "v8.9.9.89", lambda *_: None)
+    assert rolled_back, message
+    assert callbacks == ["mock-restart"]
+    assert Path(migrated.DB_PATH).read_bytes() == db_bytes
+    assert not (old / "app/ip_change_service.py").exists()
+    restored = load_panel(old, old)
+    assert restored.app.test_client().get("/health").json["ok"]
+    with closing(restored.db()) as conn:
+        assert conn.execute("SELECT ip_change_auto_enabled FROM servers WHERE id=?", (sid,)).fetchone()[0] == 0

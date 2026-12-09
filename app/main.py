@@ -5799,6 +5799,7 @@ def dns_pool_edit(pool_id):
         conn.close()
         flash('Pool đang có DNS handoff/ownership chờ xử lý. Hãy chờ hoàn tất trước khi đổi Local.')
         return redirect(url_for('dns_pools_page',pool=pool_id))
+    saved=False
     try:
         conn.execute("""UPDATE dns_pools SET name=?,source_group=?,ipv4_enabled=?,ipv6_enabled=?,ttl=?,traffic_limit_gb=?,
                      rotation_enabled=?,note=?,cf_domain_id=?,dns_family=?,updated_at=? WHERE id=?""",
@@ -5807,11 +5808,12 @@ def dns_pool_edit(pool_id):
         conn.execute("DELETE FROM dns_pool_locals WHERE pool_id=?",(pool_id,))
         for lc in sorted(requested_locals):
             conn.execute("INSERT INTO dns_pool_locals(pool_id,local_code,active_slots) VALUES(?,?,?)",(pool_id,lc,requested_slots[lc]))
-        conn.commit(); flash('Đã cập nhật DNS Pool. Không có bản ghi Cloudflare nào bị thay đổi.')
+        conn.commit(); saved=True; flash('Đã cập nhật DNS Pool. Không có bản ghi Cloudflare nào bị thay đổi.')
     except sqlite3.IntegrityError:
         flash('Hostname DNS Pool đã được Pool khác sử dụng.')
     finally: conn.close()
-    return redirect(url_for('dns_pools_page',pool=pool_id))
+    # Saved: collapse the Thao tác panel. Failed: keep this Pool open to fix it.
+    return redirect(url_for('dns_pools_page') if saved else url_for('dns_pools_page',pool=pool_id))
 
 @app.post("/dns-pools/<int:pool_id>/controller")
 @login_required
@@ -7237,7 +7239,7 @@ def ip_change_page():
             expiry_class=("expired" if expiry and now >= expiry else "warning" if expiry and expiry - now <= timedelta(days=7) else "ok" if expiry else "unknown"),
             auto=bool(row["ip_change_auto_enabled"]),
             task_label=IP_CHANGE_TASK_LABELS.get(task, task), task_active=task in ip_change_service.ACTIVE_STATES,
-            request_problem=ip_change_service.request_problem(row, now),
+            request_problem=ip_change_service.request_problem(row, now, manual=True),
             auto_used=used, auto_today=daily.get(row["id"], 0), auto_grant_expiries=grants,
             auto_locked_until=lock_until.isoformat() if locked else "",
             auto_wait_until=wait_until.isoformat() if wait_until and now < wait_until else "",

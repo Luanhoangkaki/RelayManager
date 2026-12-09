@@ -32,6 +32,9 @@ ACTIVE_STATES = (
 )
 OBSERVABLE_STATES = ACTIVE_STATES[1:]
 SLOT_STATES = ("SUBMITTING", "SUBMITTED", "POLLING", "REBOOTING", "VERIFIED_PENDING_DNS")
+# Waiting for heartbeat/connectivity evidence is not an in-flight provider call.
+VERIFICATION_STATES = ("NEEDS_VERIFICATION", "VERIFIED_PENDING_DNS")
+RUNNING_STATES = tuple(state for state in ACTIVE_STATES if state not in VERIFICATION_STATES)
 PROVIDERS = ("lala.gg", "lala", "lala_lightsail")
 
 _worker_guard = Lock()
@@ -122,9 +125,29 @@ def request_wait_until(row):
     return max(filter(None, (last_request + COOLDOWN if last_request else None, retry_at)), default=None)
 
 
-def request_problem(row, now):
-    if row["ip_change_status"] in ACTIVE_STATES:
+def request_problem(row, now, *, manual=False):
+    """Return why a new IPv4 change cannot start now (empty string = allowed).
+
+    Auto keeps the strict rule: any unfinished task blocks it.  A manual
+    request is blocked only by a task that may still be running.  An
+    unconfirmed POST (NEEDS_VERIFICATION) keeps blocking manual until the
+    verification window has elapsed, so the provider is never asked to
+    reboot twice for one change; VERIFIED_PENDING_DNS already has its new
+    IPv4.  The Auto 6/24h quota is never consulted here: it only gates Auto.
+    """
+    status = row["ip_change_status"]
+    if status in (RUNNING_STATES if manual else ACTIVE_STATES):
         return "VPS đang có tác vụ đổi IPv4 cần xử lý."
+    if status == "NEEDS_VERIFICATION":
+        # The earlier POST may still be executing at the provider. Manual may
+        # only take over once the window has passed AND the VPS is back online
+        # with a heartbeat newer than that POST (still reporting the old IPv4,
+        # otherwise reconciliation would already have moved it on).
+        started = _parse(row["ip_change_last_request_at"])
+        seen = _parse(row["last_seen"])
+        if (not started or not seen or now - started < VERIFICATION_MAX_AGE
+                or row["status"] != "ONLINE" or seen <= started):
+            return "Đang chờ xác minh kết quả lần đổi IPv4 trước (tối đa 10 phút, cần heartbeat mới)."
     if row["ip_change_provider"] not in PROVIDERS:
         return "Chưa cấu hình provider đổi IPv4."
     if not _is_ipv4(row["current_ip"]):
@@ -144,7 +167,7 @@ def request_problem(row, now):
     return ""
 
 
-def _queue(conn, row, mode, now):
+def _queue(conn, row, mode, now, message="Đã xếp hàng yêu cầu đổi IPv4."):
     key = new_idempotency_key()
     conn.execute("""UPDATE servers SET ip_change_status='PENDING',ip_change_mode=?,
                     ip_change_idempotency_key=?,ip_change_blocked_ip=?,
@@ -153,7 +176,7 @@ def _queue(conn, row, mode, now):
                  (mode, key, row["current_ip"], row["id"]))
     _insert_history(conn, dict(row, ip_change_mode=mode, ip_change_idempotency_key=key,
                                ip_change_blocked_ip=row["current_ip"], ip_change_seen_ip=None),
-                    "PENDING", "Đã xếp hàng yêu cầu đổi IPv4.", now)
+                    "PENDING", message, now)
 
 
 def start_change(main, server_id):
@@ -164,10 +187,15 @@ def start_change(main, server_id):
         if row is None:
             return False, "VPS không tồn tại."
         now = datetime.now(timezone.utc)
-        problem = request_problem(row, now)
+        # BEGIN IMMEDIATE + re-read: two manual clicks, or a manual click racing
+        # the worker, can never queue two changes for the same VPS.
+        problem = request_problem(row, now, manual=True)
         if problem:
             return False, problem
-        _queue(conn, row, "manual", now)
+        superseded = row["ip_change_status"] in VERIFICATION_STATES
+        _queue(conn, row, "manual", now,
+               "Đã xếp hàng đổi IPv4 thủ công; ngừng chờ xác minh tác vụ trước." if superseded
+               else "Đã xếp hàng yêu cầu đổi IPv4.")
     return True, "Đã xếp hàng yêu cầu đổi IPv4."
 
 
