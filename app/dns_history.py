@@ -38,10 +38,19 @@ PHASE_LABELS = {
 TERMINAL = ("DONE", "CANCELLED", "ERROR")
 UNAVAILABLE_MESSAGE = ("Không đọc được lịch sử chuyển đổi: cơ sở dữ liệu chỉ đọc "
                        "tạm thời không khả dụng. Vui lòng thử lại sau.")
+FLOW_LIMIT_MESSAGE = ("Dữ liệu lịch sử vượt giới hạn xử lý chi tiết luồng cho ngày này. "
+                      "Vui lòng xem Nhật ký chuyển đổi bên dưới.")
+MAX_FLOW_ROWS = 2000
+FLOW_SCAN_BUDGET = 2_000_000
+SQLITE_MAX_ID = 2**63 - 1
 
 
 class HistoryUnavailable(Exception):
     """The database could not be opened or read in read-only mode."""
+
+
+class FlowLimitExceeded(Exception):
+    """The day or the scan required to read it exceeds the flow route budget."""
 
 
 def open_readonly(db_path, timeout=10):
@@ -313,6 +322,151 @@ def history(conn, pool, year, month, day=None, reason="", status="", q="", page=
     )
 
 
+# --- v8.9.9.99: per-day VPS switch flows (read-only, derived from handoffs) ---
+#
+UNVERIFIED_LABEL = "Chưa đủ dữ liệu xác minh các lần chuyển đổi thuộc cùng luồng hay khác luồng"
+
+# Filter the UTC format written by utcnow() at exact whole-second day bounds.
+# With another offset, a calendar-date prefix can differ from UTC by one day.
+# Nonstandard formats and terminal timestamp fallback use the legacy parser.
+_ISO_DATE = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
+_DATE_CANDIDATE = f"""(CASE
+    WHEN {{col}} GLOB '{_ISO_DATE}T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*+00:00'
+    THEN substr({{col}}, 1, 19) >= :start AND substr({{col}}, 1, 19) < :end
+    ELSE {{col}} NOT GLOB '{_ISO_DATE}*'
+         OR substr({{col}}, 1, 10) BETWEEN :earliest_date AND :latest_date
+END)"""
+_DAY_ROWS = f"""
+    SELECT id, local_code, family, old_server_id, new_server_id, trigger_reason,
+           phase, created_at, updated_at
+    FROM dns_pool_handoffs
+    WHERE pool_id = :pool_id
+      AND CASE WHEN {_DATE_CANDIDATE.format(col="created_at")}
+                 OR (phase IN ('DONE', 'CANCELLED', 'ERROR')
+                     AND {_DATE_CANDIDATE.format(col="updated_at")})
+               THEN history_event_in_day(phase, created_at, updated_at)
+               ELSE 0 END
+    LIMIT :row_limit
+"""
+
+
+def _day_rows(conn, pool, d0, d1):
+    """Return only an entire day of eligible rows, or stop with an explicit error."""
+    pool_created = _pool_created(pool)
+
+    def event_in_day(phase, created_at, updated_at):
+        ts = _event_time(dict(phase=phase, created_at=created_at, updated_at=updated_at))
+        if ts is None or not d0 <= ts < d1:
+            return False
+        started = parse_ts(created_at) if pool_created is not None else None
+        return started is None or started >= pool_created
+
+    # Completed handoffs lack a Pool/date index. Bound SQLite's scan even for
+    # days with no matches. The sentinel row also bounds the response and UI.
+    progress_interval = 1000
+    remaining = FLOW_SCAN_BUDGET
+
+    def stop_at_budget():
+        nonlocal remaining
+        remaining -= progress_interval
+        return remaining <= 0
+
+    conn.create_function("history_event_in_day", 3, event_in_day)
+    conn.set_progress_handler(stop_at_budget, progress_interval)
+    try:
+        rows = conn.execute(_DAY_ROWS, dict(
+            pool_id=int(pool["id"]),
+            start=d0.strftime("%Y-%m-%dT%H:%M:%S"),
+            end=d1.strftime("%Y-%m-%dT%H:%M:%S"),
+            earliest_date=(d0.date() - timedelta(days=1)).isoformat(),
+            latest_date=(d1.date() + timedelta(days=1)).isoformat(),
+            row_limit=MAX_FLOW_ROWS + 1,
+        )).fetchall()
+    except sqlite3.OperationalError as e:
+        if remaining <= 0:
+            raise FlowLimitExceeded from e
+        raise
+    finally:
+        conn.set_progress_handler(None, 0)
+        conn.create_function("history_event_in_day", 3, None)
+    if len(rows) > MAX_FLOW_ROWS:
+        raise FlowLimitExceeded
+    return rows
+
+
+def split_flows(events):
+    """Keep single observed switches separate and leave ambiguous scopes unidentified.
+
+    A handoff records VPS IDs. An assignment can be removed and recreated
+    between two handoffs with no corresponding history row. Matching IDs or
+    timestamps cannot establish continuity, even in the same Local and family.
+    """
+    by_scope = {}
+    for e in events:
+        by_scope.setdefault((e["local"], e["family"]), []).append(e)
+    flows, unidentified = [], []
+    for scope, switches in by_scope.items():
+        local, family = scope
+        if local and family in ("A", "AAAA") and len(switches) == 1:
+            flows.append(dict(scope=scope, events=switches))
+        else:
+            unidentified.extend(switches)
+    flows.sort(key=lambda f: (f["events"][0]["ts"], f["events"][0]["id"]))
+    unidentified.sort(key=lambda e: (e["ts"], e["id"]))
+    return flows, unidentified
+
+
+def flows_for_day(conn, pool, year, month, day):
+    """Read-only detail of the switches completed on one VN day, split by flow."""
+    d0, d1 = day_bounds(year, month, day)
+    rows = _day_rows(conn, pool, d0, d1)
+    completed = [dict(
+        id=r["id"], ts=_event_time(r), local=r["local_code"] or "",
+        family=r["family"], old=r["old_server_id"], new=r["new_server_id"],
+        reason=r["trigger_reason"], phase=r["phase"],
+    ) for r in rows if _completed(r)]
+    flows, unidentified = split_flows(completed)
+    ids = {x for e in completed for x in (e["old"], e["new"])}
+    names = _server_names(conn, ids)
+
+    def fmt_event(e, step=None):
+        cat = classify(e["reason"])
+        out = dict(
+            id=e["id"], time=_fmt(e["ts"]), local=e["local"],
+            family={"AAAA": "IPv6 (AAAA)", "A": "IPv4 (A)"}.get(e["family"], e["family"] or "-"),
+            old_server=names.get(e["old"], f"VPS #{e['old']}"), old_server_id=e["old"],
+            new_server=names.get(e["new"], f"VPS #{e['new']}"), new_server_id=e["new"],
+            reason_code=e["reason"] or "", reason=reason_label(e["reason"]), category=cat,
+            phase=e["phase"], phase_label=PHASE_LABELS.get(e["phase"], e["phase"]))
+        if step is not None:
+            out["step"] = step
+        return out
+
+    out_flows = []
+    for n, f in enumerate(flows, 1):
+        local, fam = f["scope"]
+        evs = [fmt_event(e, i) for i, e in enumerate(f["events"], 1)]
+        out_flows.append(dict(
+            index=n, label=f"Luồng {n:02d}", local=local, family=fam,
+            family_label="IPv6 (AAAA)" if fam == "AAAA" else "IPv4 (A)",
+            total=len(evs), first_time=evs[0]["time"], last_time=evs[-1]["time"],
+            events=evs))
+    un_events = []
+    for e in unidentified:
+        item = fmt_event(e)
+        item.update(why="unverified", why_label=UNVERIFIED_LABEL)
+        un_events.append(item)
+    total = sum(f["total"] for f in out_flows) + len(un_events)
+    return dict(
+        pool=dict(id=int(pool["id"])), year=year, month=month, day=day,
+        date="%04d-%02d-%02d" % (year, month, day),
+        total=total, flow_count=len(out_flows), flows=out_flows,
+        unidentified=dict(total=len(un_events), events=un_events),
+        incomplete=len(rows) - len(completed),
+        note=("Luồng chỉ biểu thị lần chuyển đổi đơn lẻ đã ghi nhận theo ngày. "
+              "Lịch sử không có dữ liệu xác minh các bước thuộc cùng slot."))
+
+
 def to_csv(events):
     buf = io.StringIO()
     w = csv.writer(buf)
@@ -383,6 +537,38 @@ def register_routes(app, db_path_fn):
         if err is not None:
             return err
         data.pop("all_events")
+        resp = jsonify(data)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    @app.get("/dns-pools/<pool_id>/history-flows.json")
+    def dns_pool_history_flows_json(pool_id):
+        # Loaded only when the user clicks a chart bar; failures stay inside this route.
+        if not getattr(current_user, "is_authenticated", False):
+            return _fail(401, "unauthorized", "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.")
+        pool_id = int(pool_id) if len(pool_id) <= 19 and pool_id.isascii() and pool_id.isdecimal() else 0
+        if not 1 <= pool_id <= SQLITE_MAX_ID:
+            return _fail(400, "invalid pool_id", "Mã DNS Pool không hợp lệ.")
+        try:
+            p = parse_params(request.args)
+            if not p["day"]:
+                raise ValueError("day")
+        except ValueError as e:
+            return _fail(400, f"invalid {e}", "Bộ lọc không hợp lệ.")
+        try:
+            with closing(open_readonly(db_path_fn())) as conn:
+                pool = conn.execute("SELECT * FROM dns_pools WHERE id=?", (pool_id,)).fetchone()
+                if not pool:
+                    return _fail(404, "not found", "Không tìm thấy DNS Pool.")
+                data = flows_for_day(conn, pool, p["year"], p["month"], p["day"])
+        except FlowLimitExceeded:
+            return _fail(422, "flow_limit", FLOW_LIMIT_MESSAGE)
+        except (HistoryUnavailable, sqlite3.Error) as e:
+            app.logger.warning("DNS history flows unavailable for pool %s: %s", pool_id, e)
+            return _fail(503, "unavailable", UNAVAILABLE_MESSAGE)
+        except Exception:
+            app.logger.exception("DNS history flows failed for pool %s", pool_id)
+            return _fail(500, "flow_error", "Không phân tích được luồng chuyển đổi. Nhật ký bên dưới vẫn dùng được.")
         resp = jsonify(data)
         resp.headers["Cache-Control"] = "no-store"
         return resp

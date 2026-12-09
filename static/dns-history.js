@@ -1,5 +1,5 @@
 /* DNS Pool: lịch sử đổi VPS (chỉ đọc).
-   Chỉ gửi GET tới /dns-pools/<id>/history.json|csv; không ghi dữ liệu.
+   Chỉ gửi GET tới các route lịch sử của DNS Pool; không ghi dữ liệu.
    Mọi giá trị từ server đều được escape trước khi chèn vào HTML. */
 (()=>{'use strict';
 const CATS=['block','exhausted','offline','paused','other'];
@@ -14,8 +14,10 @@ const int=v=>{const n=Number(v);return Number.isFinite(n)?n:0};
 const vnToday=()=>{const d=new Date(Date.now()+7*36e5);return{y:d.getUTCFullYear(),m:d.getUTCMonth()+1,d:d.getUTCDate()}};
 const daysIn=(y,m)=>new Date(Date.UTC(y,m,0)).getUTCDate();
 const fmtDay=s=>{const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s||''));return m?`${m[3]}/${m[2]}/${m[1]}`:String(s||'')};
-const S={id:null,name:'',year:0,month:0,day:'',reason:'',status:'',q:'',page:1,per:25,ctl:null,back:null,timer:0,labels:CAT_LABEL};
+const S={id:null,name:'',year:0,month:0,day:'',reason:'',status:'',q:'',page:1,per:25,ctl:null,back:null,timer:0,labels:CAT_LABEL,fctl:null,flow:null,dayTotals:{}};
 let R=null,E={};
+const newFlow=()=>({key:'',state:'',data:null,msg:'',open:new Set()});
+S.flow=newFlow();
 
 function build(){
   if(R)return;
@@ -39,9 +41,9 @@ function build(){
   E={dialog:q('.dnsh-dialog'),title:q('#dnshTitle'),meta:q('.dnsh-meta'),csv:q('.dnsh-csv'),year:q('[data-f=year]'),month:q('[data-f=month]'),day:q('[data-f=day]'),reason:q('[data-f=reason]'),status:q('[data-f=status]'),q:q('[data-f=q]'),body:q('.dnsh-body'),overlay:q('.dnsh-overlay')};
   R.addEventListener('click',onClick);
   R.addEventListener('keydown',onKey);
-  E.year.addEventListener('change',()=>{const t=vnToday();S.year=int(E.year.value)||t.y;if(S.year===t.y&&S.month>t.m)S.month=t.m;S.day='';fillMonths();fillDays();reload()});
-  E.month.addEventListener('change',()=>{S.month=int(E.month.value)||1;S.day='';fillDays();reload()});
-  E.day.addEventListener('change',()=>{S.day=E.day.value;reload()});
+  E.year.addEventListener('change',()=>{const t=vnToday();S.year=int(E.year.value)||t.y;if(S.year===t.y&&S.month>t.m)S.month=t.m;S.day='';resetFlow();fillMonths();fillDays();reload()});
+  E.month.addEventListener('change',()=>{S.month=int(E.month.value)||1;S.day='';resetFlow();fillDays();reload()});
+  E.day.addEventListener('change',()=>{S.day=E.day.value;resetFlow();reload()});
   E.reason.addEventListener('change',()=>{S.reason=E.reason.value;reload()});
   E.status.addEventListener('change',()=>{S.status=E.status.value;reload()});
   E.q.addEventListener('input',()=>{clearTimeout(S.timer);S.timer=setTimeout(()=>{S.q=E.q.value.trim();reload()},300)});
@@ -125,8 +127,102 @@ function render(d){
   const notes=[d.ip_note||'Lịch sử không lưu IP cũ.','Bị chặn = IP của VPS cũ không qua China Check, không phải tên miền bị chặn.'];
   h+=`<ul class="dnsh-notes">${notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul>`;
   if(int(d.month_total)===0)h+=`<div class="dnsh-empty-month" role="status"><b>Chưa có lần đổi VPS hoàn tất nào trong tháng ${esc(mLabel)}.</b><small>Biểu đồ và bảng vẫn hiển thị đủ ngày; chọn tháng khác để xem lịch sử cũ hơn.</small></div>`;
-  h+=chart(d)+daily(d)+table(d);
+  S.dayTotals={};(d.per_day||[]).forEach(x=>{S.dayTotals[int(x.day)]=int(x.total)});
+  h+=chart(d)+'<div id="dnsh-flows"></div>'+daily(d)+table(d);
+  const focus=focusedFlowButton();
   E.body.innerHTML=h;
+  paintFlows(focus);
+}
+
+/* --- Chi tiết luồng chuyển đổi theo ngày (chỉ tải khi bấm cột biểu đồ) --- */
+const flowKey=()=>S.day?`${S.year}-${S.month}-${S.day}`:'';
+function resetFlow(){if(S.fctl){S.fctl.abort();S.fctl=null}S.flow=newFlow();paintFlows()}
+async function loadFlows(){
+  if(S.fctl)S.fctl.abort();
+  const key=flowKey();if(!key)return;
+  const ctl=S.fctl=new AbortController();
+  S.flow=Object.assign(newFlow(),{key,state:'loading'});
+  paintFlows();
+  try{
+    const q=new URLSearchParams({year:S.year,month:S.month,day:S.day});
+    const res=await fetch(`/dns-pools/${encodeURIComponent(S.id)}/history-flows.json?${q}`,{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'},signal:ctl.signal});
+    const type=res.headers.get('content-type')||'',isJson=type.includes('json');
+    let data=null;
+    if(isJson){try{data=await res.json()}catch(_){data=null}}
+    if(ctl!==S.fctl)return;
+    if(res.status===422&&data?.error==='flow_limit'){
+      S.flow.state='limit';
+      S.flow.msg=data.message||'Dữ liệu vượt giới hạn hiển thị. Vui lòng xem Nhật ký chuyển đổi bên dưới.';
+      return;
+    }
+    if(!res.ok||!isJson||!data||!Array.isArray(data.flows)||!data.unidentified)throw new Error((data&&typeof data.message==='string'&&data.message)||errText(res.status,type));
+    S.flow.data=data;S.flow.state='ready';
+    if(data.flows.length)S.flow.open.add(int(data.flows[0].index));
+  }catch(err){
+    if((err&&err.name==='AbortError')||ctl!==S.fctl)return;
+    S.flow.state='error';
+    S.flow.msg=err instanceof TypeError?'Mất kết nối tới panel. Thử lại sau.':(err&&err.message)||'Không tải được chi tiết luồng.';
+  }finally{
+    if(ctl===S.fctl){S.fctl=null;paintFlows()}
+  }
+}
+function flowRows(evs,un){
+  return evs.map(e=>{
+    const ph=String(e.phase||''),st=STATUS[ph]?ph.toLowerCase():'other';
+    const extra=un?`<td><span class="local-code">${esc(e.local||'-')}</span></td><td>${esc(e.family)}</td>`:'';
+    const why=un&&e.why_label?`<small class="dnsh-code">${esc(e.why_label)}</small>`:'';
+    const code=e.reason_code?`<small class="dnsh-code">${esc(e.reason_code)}</small>`:'';
+    return `<tr><td class="dnsh-flow-step">${un?'':esc(e.step)}</td><td class="dnsh-time"><b>${esc(e.time)}</b></td>${extra}<td class="dnsh-switch"><span title="ID ${esc(e.old_server_id)}">${esc(e.old_server)}</span><span class="dnsh-arrow" aria-hidden="true">→</span><span title="ID ${esc(e.new_server_id)}">${esc(e.new_server)}</span></td><td><span class="dnsh-reason cat-${esc(e.category)}"><i aria-hidden="true"></i>${esc(e.reason)}</span>${code}${why}</td><td><span class="dnsh-status st-${esc(st)}">${esc(e.phase_label||ph)}</span></td></tr>`;
+  }).join('');
+}
+function flowTable(evs,un){
+  return `<div class="dnsh-table-wrap"><table class="dnsh-table dnsh-flow-table"><thead><tr><th>${un?'':'Bước'}</th><th>Hoàn tất lúc (UTC+7)</th>${un?'<th>Local</th><th>Family</th>':''}<th>VPS cũ → VPS mới</th><th>Nguyên nhân</th><th>Trạng thái</th></tr></thead><tbody>${flowRows(evs,un)}</tbody></table></div>`;
+}
+function flowItem(id,head,body,open,cls){
+  return `<div class="dnsh-flow${cls||''}${open?' is-open':''}"><button type="button" class="dnsh-flow-head" data-flow="${esc(id)}" aria-expanded="${open}"><span class="dnsh-flow-chev" aria-hidden="true">▸</span>${head}</button>${open?`<div class="dnsh-flow-body">${body}</div>`:''}</div>`;
+}
+function flowSection(){
+  const f=S.flow,scope=`ngày ${pad(S.day)}/${pad(S.month)}/${S.year}`;
+  const headEl=(extra)=>`<div class="dnsh-section-head"><h4>Chi tiết chuyển đổi VPS · ${esc(scope)}</h4>${extra||''}</div>`;
+  if(f.state==='loading')return `<section class="dnsh-section dnsh-flows" aria-busy="true">${headEl()}<div class="dnsh-flow-state"><span class="dnsh-spin" aria-hidden="true"></span>Đang tải chi tiết luồng…</div></section>`;
+  if(f.state==='error'||f.state==='limit'){
+    const retry=f.state==='error'?'<button type="button" class="ui-btn ghost sm" data-act="flow-retry">Thử lại</button>':'';
+    return `<section class="dnsh-section dnsh-flows">${headEl()}<div class="dnsh-error" role="alert"><p>${esc(f.msg)}</p>${retry}</div></section>`;
+  }
+  const d=f.data,un=d.unidentified||{total:0,events:[]},unTotal=int(un.total),total=int(d.total);
+  if(!total&&!int(d.incomplete))return `<section class="dnsh-section dnsh-flows">${headEl()}<div class="dnsh-empty-month" role="status"><b>Không có lần chuyển đổi VPS hoàn tất nào trong ${esc(scope)}.</b></div></section>`;
+  const exp=S.dayTotals[int(d.day)],match=exp===undefined||exp===total;
+  const flowsTotal=total-unTotal;
+  const badge=match?`<span class="dnsh-flow-ok" title="Tổng các luồng và nhóm Chưa xác định bằng số trên biểu đồ">✓ Khớp biểu đồ</span>`:`<span class="dnsh-flow-warn" role="alert">⚠ Lệch biểu đồ (${esc(exp)})</span>`;
+  const sum=`<div class="dnsh-flow-summary"><span>Tổng <b>${esc(total)}</b> lần chuyển đổi = <b>${esc(flowsTotal)}</b> trong ${esc(int(d.flow_count))} luồng + <b>${esc(unTotal)}</b> chưa xác định</span>${badge}<span class="dnsh-flow-actions"><button type="button" class="ui-btn ghost sm" data-flow-all="open">Mở tất cả</button><button type="button" class="ui-btn ghost sm" data-flow-all="close">Thu gọn tất cả</button></span></div>`;
+  const items=d.flows.map(fl=>{
+    const open=f.open.has(int(fl.index)),t0=String(fl.first_time||'').slice(11),t1=String(fl.last_time||'').slice(11);
+    const head=`<b class="dnsh-flow-name">${esc(fl.label)}</b><span class="local-code">${esc(fl.local||'-')}</span><span class="dnsh-fam">${esc(fl.family_label)}</span><span class="dnsh-flow-count"><b>${esc(int(fl.total))}</b> lần chuyển đổi</span><small>${esc(t0)}${t1&&t1!==t0?' → '+esc(t1):''}</small>`;
+    return flowItem(int(fl.index),head,open?flowTable(fl.events||[],false):'',open);
+  }).join('');
+  let unHtml='';
+  if(unTotal){
+    const open=f.open.has('un');
+    const head=`<b class="dnsh-flow-name">Chưa xác định</b><span class="dnsh-flow-count"><b>${esc(unTotal)}</b> lần chuyển đổi</span><small>Không đủ dữ liệu xác minh luồng; không suy đoán Slot, IP hay thời điểm bắt đầu</small>`;
+    unHtml=flowItem('un',head,open?flowTable(un.events||[],true):'',open,' is-unknown');
+  }
+  const inc=int(d.incomplete)>0?`<p class="dnsh-flow-note">Còn ${esc(int(d.incomplete))} sự kiện chưa hoàn tất (đang chạy, lỗi hoặc đã hủy) — xem trong Nhật ký chuyển đổi bên dưới; không tính vào tổng này.</p>`:'';
+  const note=`<p class="dnsh-flow-note">${esc(d.note||'Số luồng chỉ là nhãn hiển thị theo ngày.')} Thời gian là lúc chuyển đổi hoàn tất.</p>`;
+  return `<section class="dnsh-section dnsh-flows">${headEl()}${sum}<div class="dnsh-flow-list">${items}${unHtml}</div>${inc}${note}</section>`;
+}
+function focusedFlowButton(){return document.activeElement?.closest('#dnsh-flows button')}
+function paintFlows(focus=focusedFlowButton()){
+  const host=E.body&&E.body.querySelector('#dnsh-flows');
+  if(!host)return;
+  const f=S.flow;
+  try{host.innerHTML=f.key&&f.key===flowKey()&&f.state?flowSection():''}
+  catch(_){host.innerHTML='<section class="dnsh-section dnsh-flows"><div class="dnsh-error" role="alert"><p>Không hiển thị được chi tiết luồng. Nhật ký bên dưới vẫn dùng được.</p></div></section>'}
+  if(focus){
+    const {flow,flowAll,act}=focus.dataset;
+    const replacement=[...host.querySelectorAll('button')].find(b=>
+      b.dataset.flow===flow&&b.dataset.flowAll===flowAll&&b.dataset.act===act);
+    (replacement||E.dialog).focus({preventScroll:true});
+  }
 }
 
 function chart(d){
@@ -140,7 +236,7 @@ function chart(d){
     return `<button type="button" class="dnsh-bar${sel?' is-selected':''}" data-day="${int(x.day)}" title="${esc(tip)}" aria-label="${esc(tip)}" aria-pressed="${sel}"${fut?' disabled':''}><em class="dnsh-bar-val${tot?'':' is-zero'}">${fut?'':tot}</em><span class="dnsh-bar-fill">${segs}</span><small>${int(x.day)}</small></button>`;
   }).join('');
   const legend=CATS.map(c=>`<span><i class="seg-${c}"></i>${esc(S.labels[c])} <b>${int(bc[c])}</b></span>`).join('');
-  return `<section class="dnsh-section"><div class="dnsh-section-head"><h4>Số lần đổi hoàn tất theo ngày</h4><small>Bấm vào cột để lọc theo ngày, bấm lại để bỏ lọc</small></div><div class="dnsh-chart-scroll"><div class="dnsh-chart" style="--dnsh-days:${days.length||1}">${bars}</div></div><div class="dnsh-legend">${legend}</div><button type="button" class="dnsh-journal-link" data-act="journal">↓ Xem nhật ký chuyển đổi <span class="dnsh-journal-count">${int(d.total_events)} sự kiện nhật ký</span></button></section>`;
+  return `<section class="dnsh-section"><div class="dnsh-section-head"><h4>Số lần đổi hoàn tất theo ngày</h4><small>Bấm vào cột để lọc theo ngày và xem chi tiết luồng, bấm lại để bỏ lọc</small></div><div class="dnsh-chart-scroll"><div class="dnsh-chart" style="--dnsh-days:${days.length||1}">${bars}</div></div><div class="dnsh-legend">${legend}</div><button type="button" class="dnsh-journal-link" data-act="journal">↓ Xem nhật ký chuyển đổi <span class="dnsh-journal-count">${int(d.total_events)} sự kiện nhật ký</span></button></section>`;
 }
 
 function daily(d){
@@ -178,7 +274,20 @@ function onClick(e){
   if(t.classList.contains('dnsh-close')){close();return}
   if(t.dataset.act==='retry'){load();return}
   if(t.dataset.act==='journal'){R.querySelector('#dnsh-event-log')?.scrollIntoView({behavior:'smooth',block:'start'});return}
-  if(t.dataset.day){S.day=String(S.day)===t.dataset.day?'':t.dataset.day;E.day.value=S.day;reload();return}
+  if(t.dataset.act==='flow-retry'){loadFlows();return}
+  if(t.dataset.flow!==undefined){const k=t.dataset.flow==='un'?'un':parseInt(t.dataset.flow,10);S.flow.open.has(k)?S.flow.open.delete(k):S.flow.open.add(k);paintFlows();return}
+  if(t.dataset.flowAll){
+    const fl=S.flow.data;S.flow.open.clear();
+    if(t.dataset.flowAll==='open'&&fl){fl.flows.forEach(x=>S.flow.open.add(int(x.index)));if(int(fl.unidentified&&fl.unidentified.total))S.flow.open.add('un')}
+    paintFlows();return;
+  }
+  if(t.dataset.day){
+    S.day=String(S.day)===t.dataset.day?'':t.dataset.day;E.day.value=S.day;
+    resetFlow();
+    // Chi tiết luồng chỉ được truy vấn khi bấm cột biểu đồ (không phải bảng ngày / bộ lọc).
+    if(S.day&&t.classList.contains('dnsh-bar'))loadFlows();
+    reload();return;
+  }
   if(t.dataset.page){S.page=Math.max(1,parseInt(t.dataset.page,10)||1);load();E.body.scrollTop=0}
 }
 function onKey(e){
@@ -196,6 +305,7 @@ function open(id,name,trigger){
   build();
   const t=vnToday();
   Object.assign(S,{id,name,year:t.y,month:t.m,day:'',reason:'',status:'',q:'',page:1,back:trigger||document.activeElement});
+  if(S.fctl){S.fctl.abort();S.fctl=null}S.flow=newFlow();
   E.reason.value='';E.status.value='';E.q.value='';
   fillYears();fillMonths();fillDays();
   E.title.textContent=`Lịch sử đổi VPS · ${name}`;
@@ -208,6 +318,7 @@ function open(id,name,trigger){
 function close(){
   if(!R||R.hidden)return;
   if(S.ctl){S.ctl.abort();S.ctl=null}
+  if(S.fctl){S.fctl.abort();S.fctl=null}
   clearTimeout(S.timer);setLoading(false);
   R.hidden=true;document.documentElement.classList.remove('dnsh-lock');
   if(S.back&&typeof S.back.focus==='function')S.back.focus();
