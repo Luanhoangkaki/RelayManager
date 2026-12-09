@@ -15,6 +15,8 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from .version import is_newer, parse_version
+
 logger = logging.getLogger("relay-updater")
 
 # GitHub API configuration
@@ -24,6 +26,9 @@ GITHUB_API_BASE = "https://api.github.com"
 GITHUB_API_TIMEOUT = 10  # seconds
 GITHUB_API_MAX_RETRIES = 3
 GITHUB_API_RETRY_DELAY = 2  # seconds
+GITHUB_RELEASES_PER_PAGE = 100
+GITHUB_RELEASES_MAX_PAGES = 10
+_NEXT_RELEASE_PAGE = re.compile(r'>\s*;\s*rel="next"(?=\s*(?:[,;]|$))', re.IGNORECASE)
 
 # Only these tags can identify a stable RelayManager release.
 _VERSION_TAG_RE = re.compile(r"^v?\d+(?:\.\d+){2,}$", re.IGNORECASE)
@@ -52,16 +57,19 @@ def _make_github_request(
     url: str,
     timeout: int = GITHUB_API_TIMEOUT,
     retries: int = GITHUB_API_MAX_RETRIES,
-) -> dict[str, Any]:
+    *,
+    response_headers: dict[str, str] | None = None,
+) -> Any:
     """Make GitHub API request with retry logic and rate limit handling.
 
     Args:
         url: Full GitHub API URL
         timeout: Request timeout in seconds
         retries: Number of retry attempts on failure
+        response_headers: Receives the Link header when requested
 
     Returns:
-        Parsed JSON response as dict
+        Parsed JSON payload
 
     Raises:
         GitHubRateLimitError: Rate limit exceeded
@@ -86,8 +94,10 @@ def _make_github_request(
                         remaining, reset_time
                     )
 
-                data = response.read()
-                return json.loads(data)
+                data = json.loads(response.read())
+                if response_headers is not None:
+                    response_headers["Link"] = response.headers.get("Link", "")
+                return data
 
         except HTTPError as exc:
             if exc.code == 403:
@@ -130,7 +140,7 @@ def get_latest_stable_release(
     owner: str = DEFAULT_OWNER,
     repo: str = DEFAULT_REPO,
 ) -> dict[str, Any] | None:
-    """Fetch latest stable release from GitHub.
+    """Fetch the numerically newest stable release from GitHub.
 
     Only returns stable releases (not draft, not prerelease).
 
@@ -148,29 +158,44 @@ def get_latest_stable_release(
     url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/releases"
 
     try:
-        releases = _make_github_request(url)
+        latest = None
+        for page in range(1, GITHUB_RELEASES_MAX_PAGES + 1):
+            response_headers: dict[str, str] = {}
+            # Use Link only as a continuation signal. Build every URL on the
+            # original releases endpoint instead of following a header URL.
+            releases = _make_github_request(
+                f"{url}?per_page={GITHUB_RELEASES_PER_PAGE}&page={page}",
+                response_headers=response_headers,
+            )
+            if not isinstance(releases, list):
+                if page == 1:
+                    logger.error("GitHub releases API returned non-list: %s", type(releases))
+                    return None
+                raise GitHubAPIError(f"GitHub releases page {page} returned a non-list payload")
 
-        if not isinstance(releases, list):
-            logger.error("GitHub releases API returned non-list: %s", type(releases))
-            return None
+            for release in releases:
+                if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+                    continue
+                tag = release.get("tag_name")
+                if not is_stable_version_tag(tag):
+                    continue
+                if latest is None:
+                    if parse_version(tag):
+                        latest = release
+                elif is_newer(tag, latest["tag_name"]):
+                    latest = release
 
-        # A stable release must also have a valid numeric version tag.  This
-        # excludes test/bootstrap/beta/alpha/rc tags even when GitHub marks
-        # them as neither draft nor prerelease.
-        stable_releases = [
-            r for r in releases
-            if isinstance(r, dict)
-            and not r.get("draft", False)
-            and not r.get("prerelease", False)
-            and is_stable_version_tag(r.get("tag_name"))
-        ]
+            if not _NEXT_RELEASE_PAGE.search(response_headers.get("Link", "")):
+                break
+        else:
+            raise GitHubAPIError(
+                f"GitHub releases exceed the {GITHUB_RELEASES_MAX_PAGES}-page check limit"
+            )
 
-        if not stable_releases:
+        if latest is None:
             logger.info("No stable releases found in %s/%s", owner, repo)
             return None
 
-        # Return the first (latest) stable release
-        latest = stable_releases[0]
         logger.info("Latest stable release: %s (%s)",
                    latest.get("tag_name"), latest.get("published_at"))
         return latest
