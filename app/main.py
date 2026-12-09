@@ -23,6 +23,15 @@ try:
     from app import ip_change_service
 except ImportError:
     import ip_change_service
+# DNS Pool switch history: read-only, optional. Import errors must never
+# break the existing panel.
+try:
+    from app import dns_history
+except ImportError:
+    try:
+        import dns_history
+    except ImportError:
+        dns_history = None
 import shutil
 import re
 from datetime import date, datetime, time as datetime_time, timezone, timedelta
@@ -5704,7 +5713,23 @@ def dns_pools_page():
     overview=_dns_pool_overview(pools)
     overview['enabled_percent']=round((overview['enabled_pools']*100/overview['total_pools']) if overview['total_pools'] else 0)
     conn.close()
-    return render_template('dns_pools.html',pools=pools,selected=selected,groups=groups,group_locals=group_locals,overview=overview,cf_domains=cf_domains)
+    # History counts use their own read-only connection (no writable fallback).
+    _hist_counts=None
+    if dns_history is not None:
+        try:
+            _hist_counts=dns_history.pool_counts_readonly(DB_PATH,pools)
+        except Exception as _hist_error:
+            app.logger.warning("DNS history counts unavailable: %s",_hist_error)
+    if _hist_counts is None:
+        app.logger.warning("DNS history counts unavailable (read-only database)")
+    for p in pools: p['history_counts']=_hist_counts.get(p['id']) if _hist_counts is not None else None
+    return render_template('dns_pools.html',pools=pools,selected=selected,groups=groups,group_locals=group_locals,overview=overview,cf_domains=cf_domains,dns_history_enabled=dns_history is not None)
+
+
+try:
+    dns_history.register_routes(app, lambda: DB_PATH)
+except Exception as _dns_history_error:
+    app.logger.warning("DNS history routes disabled: %s", _dns_history_error)
 
 @app.post("/dns-pools/<int:pool_id>/edit")
 @login_required
