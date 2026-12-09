@@ -7,6 +7,12 @@
 .dns-ui-page .domain-cell .dns-hist-open:focus-visible{outline:2px solid #2563eb;outline-offset:2px}
 .dns-ui-page .dns-hist-icon{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;opacity:.55;flex:none}
 .dns-ui-page .dns-hist-open:hover .dns-hist-icon{opacity:1}
+.dns-ui-page .dns-hist-cell{cursor:pointer}
+.dns-ui-page .dns-hist-cell:hover{outline:1px solid rgba(37,99,235,.25);outline-offset:-1px}
+.dns-ui-page .dns-hist-cell:hover .dns-hist-open b{text-decoration-color:currentColor}
+.dns-ui-page .dns-hist-cell:hover .dns-hist-icon{opacity:1}
+.dns-ui-page .dns-hist-cell:has(.dns-hist-open:focus-visible){outline:2px solid #2563eb;outline-offset:-2px}
+.dns-ui-page .dns-hist-cell:has(.dns-hist-open:focus-visible) .dns-hist-open{outline:none}
 .dns-ui-page .dns-hist-counts{display:flex;flex-direction:column;align-items:flex-start;gap:3px;margin-top:5px}
 .dns-ui-page .dns-hist-line{display:inline-flex;align-items:center;gap:6px;font-size:11px;line-height:1.25;color:#64748b;white-space:nowrap}
 .dns-ui-page .dns-hist-line em{font-style:normal;min-width:46px}
@@ -219,30 +225,3 @@ html.dnsh-lock,html.dnsh-lock body{overflow:hidden}
   .dnsh-daily{min-width:620px}
   .dnsh-table{min-width:850px}
 }
-
-/* --- v8.9.9.99: chi tiết luồng chuyển đổi VPS theo ngày --- */
-.dnsh-flow-state{display:flex;align-items:center;gap:8px;padding:18px 14px;border:1px dashed var(--dnsh-line);border-radius:10px;background:var(--dnsh-raised);color:var(--dnsh-muted);font-size:13px}
-.dnsh-flow-summary{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-bottom:10px;font-size:13px}
-.dnsh-flow-summary b{font-variant-numeric:tabular-nums}
-.dnsh-flow-ok{padding:2px 9px;border-radius:999px;background:rgba(22,163,74,.14);color:#15803d;font-size:12px;font-weight:600}
-.dnsh-flow-warn{padding:2px 9px;border-radius:999px;background:rgba(229,72,77,.14);color:var(--c-block-text);font-size:12px;font-weight:600}
-.theme-managed.dark .dnsh-flow-ok{color:#4ade80}
-.dnsh-flow-actions{display:inline-flex;gap:6px;margin-left:auto}
-.dnsh-flow-list{display:flex;flex-direction:column;gap:8px}
-.dnsh-flow{border:1px solid var(--dnsh-line);border-radius:10px;background:var(--dnsh-surface);overflow:hidden}
-.dnsh-flow.is-unknown{border-style:dashed}
-.dnsh-flow-head{appearance:none;width:100%;display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:9px 12px;border:0;background:var(--dnsh-raised);color:var(--dnsh-text);font:inherit;font-size:13px;text-align:left;cursor:pointer}
-.dnsh-flow-head:hover{background:rgba(37,99,235,.08)}
-.dnsh-flow-head:focus-visible{outline:2px solid var(--dnsh-accent);outline-offset:-2px}
-.dnsh-flow-chev{display:inline-block;width:12px;color:var(--dnsh-muted);transition:transform .15s}
-.dnsh-flow.is-open .dnsh-flow-chev{transform:rotate(90deg)}
-.dnsh-flow-name{font-size:14px}
-.dnsh-flow-head small{margin-left:auto;font-size:12px;color:var(--dnsh-muted);font-variant-numeric:tabular-nums}
-.dnsh-flow-count b{font-variant-numeric:tabular-nums}
-.dnsh-fam{padding:1px 8px;border-radius:999px;border:1px solid var(--dnsh-line);font-size:11px;font-weight:600;color:var(--dnsh-muted)}
-.dnsh-flow-body{border-top:1px solid var(--dnsh-line)}
-.dnsh-flow-body .dnsh-table-wrap{border:0;border-radius:0}
-.dnsh-flow-table{min-width:720px}
-.dnsh-flow-step{width:44px;color:var(--dnsh-muted);font-variant-numeric:tabular-nums}
-.dnsh-flow-note{margin:8px 0 0;font-size:12px;color:var(--dnsh-muted)}
-@media (prefers-reduced-motion:reduce){.dnsh-flow-chev{transition:none}}
