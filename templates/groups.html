@@ -3,7 +3,7 @@
 {% block content %}
 {% set create_errors = ['Vui lòng nhập tên nhóm.', 'Default là nhóm legacy đang bảo vệ hệ thống hiện tại.', 'Nhóm DNS riêng cần hostname DNS.', 'Tên nhóm đã tồn tại.'] %}
 {% set create_failed = get_flashed_messages() | select('in', create_errors) | first | default(false) %}
-<link rel="stylesheet" href="{{ url_for('static', filename='groups-v83.css', v='7af6fd88d187') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='groups-v83.css', v='tl103a') }}">
 <!-- v81-hero v82-page-hero v82-eyebrow v82-hero-art presentation markers. -->
 <!-- legacy contract: <div id="groupCreateBody" hidden></div>; aria-expanded="false"; toggle.textContent=open ? 'Thu gọn' : 'Mở form' -->
 {% macro group_icon(name) -%}
@@ -40,13 +40,13 @@
     <div class="groups-table-scroll" role="region" aria-label="Danh sách nhóm VPS" tabindex="0">
       <table class="groups-table">
         <colgroup>
-          <col class="groups-col-name"><col class="groups-col-count"><col class="groups-col-mode">
+          <col class="groups-col-name"><col class="groups-col-count"><col class="groups-col-limit"><col class="groups-col-mode">
           <col class="groups-col-dns"><col class="groups-col-family"><col class="groups-col-v4">
           <col class="groups-col-v6"><col class="groups-col-auto"><col class="groups-col-ttl">
           <col class="groups-col-nyanpass"><col class="groups-col-actions">
         </colgroup>
         <thead>
-          <tr><th scope="col">Nhóm</th><th scope="col">VPS</th><th scope="col">Chế độ</th><th scope="col">DNS riêng</th><th scope="col">DNS Pool Family</th><th scope="col">IPv4 A</th><th scope="col">IPv6 AAAA</th><th scope="col">Auto</th><th scope="col">TTL</th><th scope="col">Nyanpass</th><th scope="col">Thao tác</th></tr>
+          <tr><th scope="col">Nhóm</th><th scope="col">VPS</th><th scope="col" title="Mỗi VPS trong nhóm có riêng toàn bộ mức này; không chia sẻ">Giới hạn / VPS</th><th scope="col">Chế độ</th><th scope="col">DNS riêng</th><th scope="col">DNS Pool Family</th><th scope="col">IPv4 A</th><th scope="col">IPv6 AAAA</th><th scope="col">Auto</th><th scope="col">TTL</th><th scope="col">Nyanpass</th><th scope="col">Thao tác</th></tr>
         </thead>
         <tbody>
           {% for g in groups %}
@@ -62,6 +62,13 @@
               </div>
             </td>
             <td><span class="groups-badge groups-on">{{g.server_count}} ({{g.online_count}} online)</span></td>
+            <td>
+              <form class="groups-family groups-limit" method="post" action="/groups/{{g.id}}/traffic-limit" title="GB/tháng cho MỖI VPS trong nhóm (RX+TX, 1024³). Đây là nguồn giới hạn duy nhất.">
+                <input type="number" name="traffic_limit_gb" min="0.1" step="any" required aria-label="Giới hạn lưu lượng mỗi VPS (GB) của nhóm {{g.name}}" value="{{ '%g'|format(g.traffic_limit_gb) if g.traffic_limit_gb and g.traffic_limit_gb > 0 else '' }}" placeholder="Chưa đặt">
+                <button class="groups-button" type="submit">Lưu</button>
+              </form>
+              {% if not g.traffic_limit_gb or g.traffic_limit_gb <= 0 %}<small class="groups-muted">Chưa hợp lệ</small>{% endif %}
+            </td>
             <td><span class="groups-badge {{'groups-outline' if legacy else 'groups-on'}}">{{'LEGACY SAFE' if legacy else 'ĐỘC LẬP'}}</span></td>
             <td>{{g.dns_hostname or ('DNS hiện tại trong Settings' if legacy else '-')}}</td>
             <td>
@@ -100,7 +107,6 @@
                       </div>
                       {{ dns_options(g) }}
                       <div class="groups-edit-fields">
-                        <label class="groups-field">Ngưỡng Legacy Group (GB/tháng)<input type="number" name="traffic_limit_gb" value="{{g.traffic_limit_gb or 950}}"></label>
                         <label class="groups-field">Ghi chú<input name="note" value="{{g.note or ''}}"></label>
                         <label class="groups-checks"><input type="checkbox" name="monthly_reboot_enabled" {% if g.monthly_reboot_enabled %}checked{% endif %}> Reboot tuần tự ngày 1</label>
                       </div>
@@ -140,7 +146,7 @@
         <label class="groups-field">Số VPS DNS cùng lúc<input type="number" name="rotation_slots" value="2"></label>
       </div>
       <div class="groups-create-bottom">
-        <label class="groups-field">Ngưỡng Legacy Group (GB/tháng)<input type="number" name="traffic_limit_gb" value="950"></label>
+        <label class="groups-field">Giới hạn lưu lượng mỗi VPS (GB/tháng, RX+TX)<input type="number" name="traffic_limit_gb" placeholder="VD: 2000" min="0.1" step="any" required aria-label="Giới hạn lưu lượng mỗi VPS (GB/tháng) của nhóm mới"></label>
         <label class="groups-checks"><input type="checkbox" name="monthly_reboot_enabled"> Reboot tuần tự ngày 1</label>
         <label class="groups-field">Ghi chú<input name="note"></label>
         <div class="groups-form-buttons">

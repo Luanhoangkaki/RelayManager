@@ -121,17 +121,18 @@ body.dark .page:has(> .groups-page) {
     text-align: left;
   }
 
-  .groups-col-name { width: 18.6%; }
+  .groups-col-name { width: 15.6%; }
   .groups-col-count { width: 8%; }
-  .groups-col-mode { width: 8.7%; }
-  .groups-col-dns { width: 12.4%; }
-  .groups-col-family { width: 14.1%; }
+  .groups-col-limit { width: 10.2%; }
+  .groups-col-mode { width: 7.7%; }
+  .groups-col-dns { width: 10.4%; }
+  .groups-col-family { width: 12.1%; }
   .groups-col-v4 { width: 3.8%; }
   .groups-col-v6 { width: 5.8%; }
   .groups-col-auto { width: 3.8%; }
   .groups-col-ttl { width: 3.1%; }
   .groups-col-nyanpass { width: 9.5%; }
-  .groups-col-actions { width: 12.2%; }
+  .groups-col-actions { width: 10.2%; }
 
   .groups-table :is(th, td) { padding: 6px; vertical-align: middle; overflow-wrap: anywhere; }
   .groups-table th { height: 29px; background: var(--groups-table-head); }
@@ -188,6 +189,8 @@ body.dark .page:has(> .groups-page) {
   }
 
   .groups-family select { width: 111px; height: 34px; padding: 0 2px 0 9px; }
+  .groups-limit input { width: 68px; height: 34px; min-width: 0; margin: 0; padding: 0 6px; border: 1px solid var(--groups-border); border-radius: 9px; background: var(--groups-field); color: var(--groups-ink); font: inherit; }
+  .groups-limit .groups-button { min-height: 34px; padding: 0 10px; }
 
   .groups-button {
     display: inline-flex;
@@ -344,17 +347,18 @@ body.dark .groups-page {
 @media (max-width: 1440px) {
   .groups-page {
     .groups-card { padding-inline: 15px; }
-    .groups-col-name { width: 12%; }
-    .groups-col-count { width: 9%; }
-    .groups-col-mode { width: 10.5%; }
-    .groups-col-dns { width: 9.5%; }
-    .groups-col-family { width: 12.1%; }
+    .groups-col-name { width: 10%; }
+    .groups-col-count { width: 7%; }
+    .groups-col-limit { width: 11%; }
+    .groups-col-mode { width: 9.5%; }
+    .groups-col-dns { width: 8.5%; }
+    .groups-col-family { width: 10.1%; }
     .groups-col-v4 { width: 5.3%; }
     .groups-col-v6 { width: 7.7%; }
     .groups-col-auto { width: 4.6%; }
     .groups-col-ttl { width: 4.2%; }
     .groups-col-nyanpass { width: 8.3%; }
-    .groups-col-actions { width: 16.8%; }
+    .groups-col-actions { width: 13.8%; }
     .groups-table :is(th, td) { padding-inline: 4px; }
     .groups-row-name { gap: 7px; }
     .groups-create-fields { grid-template-columns: 1.1fr 1.1fr .55fr 1.8fr 1.1fr; }

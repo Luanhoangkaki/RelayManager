@@ -91,7 +91,7 @@
           <td><b>{{s.current_ip or '-'}}</b><small class="locals-ipv6">{{s.current_ipv6 or '-'}}</small></td>
           <td><span class="locals-pill status-{{s.resource_state|lower}}">{% if s.resource_state=='ACTIVE' %}ĐANG DÙNG{% elif s.resource_state=='STANDBY' %}CHỜ SỬ DỤNG{% elif s.resource_state=='EXHAUSTED' %}HẾT DỮ LIỆU{% elif s.resource_state=='OFFLINE' %}OFFLINE{% else %}BLOCKED / LỖI{% endif %}</span></td>
           <td><b>{{'%.1f'|format(s.traffic_gb)}} GB</b></td>
-          <td title="{{s.traffic_limit_source}}">{{'%.0f'|format(s.traffic_limit_gb)}} GB</td>
+          <td title="{{s.traffic_limit_source}}{% if s.traffic_limit_invalid %} — VPS không nhận gán DNS mới cho tới khi Nhóm có giới hạn hợp lệ (VPS đang phục vụ được giữ nguyên){% endif %}">{% if s.traffic_limit_gb > 0 %}{{'%.0f'|format(s.traffic_limit_gb)}} GB{% else %}<span class="muted">Chưa hợp lệ</span>{% endif %}</td>
           <td><div class="locals-ratio"><span class="locals-track" aria-hidden="true"><i style="width:{{s.traffic_pct}}%"></i></span>{{s.traffic_pct}}%</div></td>
           <td>
             <form class="locals-move" method="post" action="/servers/{{s.id}}/local">

@@ -38,6 +38,7 @@ VERIFICATION_STATES = ("NEEDS_VERIFICATION", "VERIFIED_PENDING_DNS")
 RUNNING_STATES = tuple(state for state in ACTIVE_STATES if state not in VERIFICATION_STATES)
 PROVIDERS = ("lala.gg", "lala", "lala_lightsail")
 KEY_RESERVATION_PREFIX = "ip_change_key_v102:"
+POST_STARTED_SUFFIX = ":post"
 UNSENT_MESSAGE = "Chưa gửi được yêu cầu tới provider (không kết nối được). Sẽ thử lại sau thời gian chờ."
 
 _worker_guard = Lock()
@@ -134,8 +135,9 @@ def _reserve_key(main, conn, row, token):
 
 def protect_previous_key(main, conn, row):
     """Preserve the key of a pre-upgrade POST before changing its credentials."""
-    if conn.execute("SELECT 1 FROM settings WHERE key GLOB ? AND value=?",
-                    (KEY_RESERVATION_PREFIX + "*", _key_owner(row))).fetchone():
+    owner = _key_owner(row)
+    if conn.execute("SELECT 1 FROM settings WHERE key GLOB ? AND value IN (?,?)",
+                    (KEY_RESERVATION_PREFIX + "*", owner, owner + POST_STARTED_SUFFIX)).fetchone():
         return
     token = main.decrypt_text(row["ip_change_token_enc"])
     if row["ip_change_provider"] in PROVIDERS and token:
@@ -148,8 +150,9 @@ def server_has_reserved_key(conn, server_id):
 
 
 def _release_key(conn, row):
-    conn.execute("DELETE FROM settings WHERE key GLOB ? AND value=?",
-                 (KEY_RESERVATION_PREFIX + "*", _key_owner(row)))
+    owner = _key_owner(row)
+    conn.execute("DELETE FROM settings WHERE key GLOB ? AND value IN (?,?)",
+                 (KEY_RESERVATION_PREFIX + "*", owner, owner + POST_STARTED_SUFFIX))
 
 
 def protect_legacy_retry(main, conn, row, now):
@@ -272,9 +275,8 @@ def outbound_quarantine(main, cfg):
     or when. A report started before the address changed can therefore reach the
     panel after the heartbeat that announced the new address; stamping it with
     the new address would let a result about the OLD address trigger, or verify,
-    a change for the NEW one. No such report can arrive later than the longest
-    measurement plus the Agent's 15 s HTTP timeout after that heartbeat, so
-    results received inside this window are not evidence for the new address.
+    a change for the NEW one. Keep the v102 timing heuristic for Auto IP.
+    The window cannot prove which IP a legacy outbound check actually used.
     """
     targets = [t for t in main.parse_china_target_pool(cfg.get("china_target_pool_v4") or "")
                if _is_ipv4(t["ip"])]
@@ -381,8 +383,12 @@ def _auto_allowed(main, conn, row, cfg, probe, now):
     if _auto_mode(main, conn, row, cfg, probe, now) is None:
         return False
 
-    # Compare with the existing quota policy without changing how DNS uses it.
-    limit, _ = main._server_effective_pool_limit_gb(conn, row)
+    # Same single source as DNS and the UI: the VPS Group limit. An invalid Group
+    # configuration fails closed here (no automatic IP change on guesswork).
+    group_limit = main.group_traffic_limit(row["group_name"], conn)
+    if group_limit.error:
+        return False
+    limit = group_limit.gb
     traffic_at = _parse(row["traffic_updated_at"])
     if limit > 0 and (not cfg.get("traffic_data_check_enabled") or traffic_at is None
                       or not timedelta(0) <= now - traffic_at <= timedelta(seconds=main.OFFLINE_AFTER_SECONDS)
@@ -517,11 +523,19 @@ def _post_guard(main, row, token):
     ``(status, message)`` for a task that provably was not sent (or ``("", "")``
     when it is no longer ours and must be silently dropped).
     """
+    claimed_token = main.decrypt_text(row["ip_change_token_enc"])
+    if not claimed_token or token != claimed_token:
+        return "", ""
+    reservation_key = _key_reservation(main, claimed_token)
+    owner = _key_owner(row)
     with closing(main.db()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         fresh = conn.execute("SELECT * FROM servers WHERE id=?", (row["id"],)).fetchone()
         if (fresh is None or fresh["ip_change_status"] != "SUBMITTING"
                 or fresh["ip_change_idempotency_key"] != row["ip_change_idempotency_key"]):
+            return "", ""
+        reservation = conn.execute("SELECT value FROM settings WHERE key=?", (reservation_key,)).fetchone()
+        if not reservation or reservation[0] != owner:
             return "", ""
         if (fresh["ip_change_token_enc"] != row["ip_change_token_enc"]
                 or fresh["ip_change_provider"] != row["ip_change_provider"]
@@ -531,7 +545,10 @@ def _post_guard(main, row, token):
             return "CANCELLED", "IPv4 đã thay đổi trước khi gửi yêu cầu."
         if _token_conflict(main, conn, fresh, token):
             return "TOKEN_UNAVAILABLE", DUPLICATE_TOKEN_MESSAGE
-        _reserve_key(main, conn, fresh, token)
+        # Consume this claim before HTTP starts. If the worker dies here, the
+        # existing SUBMITTING recovery treats the result as unresolved.
+        conn.execute("UPDATE settings SET value=? WHERE key=?",
+                     (owner + POST_STARTED_SUFFIX, reservation_key))
     return None, None
 
 

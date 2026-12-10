@@ -335,7 +335,7 @@
     {% if not s.current_ip and not s.current_ipv6 %}<span class="muted">Chưa có IP</span>{% endif %}
     <div class="traffic-line">
       {{vps_icon('ssd')}} <span class="traffic-label">Dữ liệu:</span> {{ '%.2f'|format((s.traffic_month_bytes or 0)/1073741824) }} GB
-      {% if s.traffic_limit_override_gb %}<span> / {{s.traffic_limit_override_gb|round(1)}} GB</span>{% endif %}
+      {% if s.traffic_limit_gb %}<span title="{{s.traffic_limit_source}}"> / {{'%.0f'|format(s.traffic_limit_gb)}} GB</span>{% else %}<span class="muted" title="{{s.traffic_limit_source}} — VPS không nhận gán DNS mới cho tới khi Nhóm có giới hạn hợp lệ (VPS đang phục vụ được giữ nguyên)"> / giới hạn nhóm chưa hợp lệ</span>{% endif %}
       {% if s.rotation_selected %}<span class="slot-chip">DNS SLOT</span>{% endif %}
     </div>
   </td>
@@ -479,10 +479,10 @@
 
         <div class="manage-section">
           <div class="manage-title">Dữ liệu</div>
-          <form method="post" action="/servers/{{s.id}}/traffic-limit" class="manage-traffic" title="Để trống = dùng ngưỡng mặc định của DNS Pool/Group">
-            <input type="number" min="0.1" max="100000" step="0.1" name="traffic_limit_override_gb" value="{{s.traffic_limit_override_gb if s.traffic_limit_override_gb is not none else ''}}" placeholder="Mặc định GB">
-            <button type="submit">Lưu</button>
-          </form>
+          <div class="manage-traffic" title="Giới hạn lưu lượng chỉ được đặt tại Nhóm VPS">
+            <span>{% if s.traffic_limit_gb %}{{'%.0f'|format(s.traffic_limit_gb)}} GB / VPS{% else %}Chưa hợp lệ — VPS không nhận gán DNS mới cho tới khi Nhóm có giới hạn hợp lệ (VPS đang phục vụ được giữ nguyên){% endif %} · {{s.traffic_limit_source}}</span>
+            <a href="/groups">Đổi tại Nhóm VPS</a>
+          </div>
         </div>
 
         <div class="manage-section">
