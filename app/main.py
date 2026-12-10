@@ -850,6 +850,7 @@ def ensure_schema():
     safe_add_column(conn, "servers", "ip_change_blocked_ip", "ip_change_blocked_ip TEXT")
     safe_add_column(conn, "servers", "ip_change_last_auto_at", "ip_change_last_auto_at TEXT")
     safe_add_column(conn, "servers", "ip_change_retry_after", "ip_change_retry_after TEXT")
+    safe_add_column(conn, "servers", "ip_change_poll_after", "ip_change_poll_after TEXT")
     safe_add_column(conn, "servers", "ip_change_last_error", "ip_change_last_error TEXT")
     safe_add_column(conn, "servers", "ip_change_last_request_at", "ip_change_last_request_at TEXT")
     safe_add_column(conn, "servers", "ip_change_mode", "ip_change_mode TEXT")
@@ -1226,6 +1227,7 @@ def ensure_schema():
     ip_change_service.migrate_attempts(conn)
     ip_change_service.protect_legacy_retries(sys.modules[__name__],conn)
     ip_change_service.migrate_auto_holds(conn)
+    ip_change_service.resume_legacy_job_polls(conn)
     conn.commit()
     conn.close()
 
@@ -7952,6 +7954,7 @@ IP_CHANGE_TASK_LABELS = {
     "RECOVERY_REVIEWED": "Đã đối soát lượt cũ",
     "VERIFIED": "Đã xác minh IPv4", "NEW_IP_BLOCKED": "IPv4 mới bị chặn",
     "RETRY_WAIT": "Đang chờ thử lại", "INVALID_TOKEN": "Token bị từ chối",
+    "POST_RETRY_WAIT": "Chờ gửi lại cùng mã yêu cầu",
     "TOKEN_UNAVAILABLE": "Token không sử dụng được", "CANCELLED": "Đã hủy",
 }
 IP_CHANGE_TIMEZONE = ip_change_service.VN_TZ

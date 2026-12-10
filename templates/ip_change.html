@@ -155,7 +155,7 @@
               {% if s.warning %}<small class="ip-api-warning" data-kind="{{s.warning[0]}}" role="status">{{s.warning[1]}}</small>{% endif %}
               {% if s.recovery_reference %}
               <details>
-                <summary>Khôi phục Auto</summary>
+                <summary>Đối soát tác vụ</summary>
                 <form method="post" action="{{url_for('ip_change_recovery', server_id=s.id)}}">
                   <input type="hidden" name="csrf_token" value="{{csrf}}">
                   <input type="hidden" name="attempt" value="{{s.recovery_reference}}">
@@ -166,7 +166,7 @@
                       <option value="not_accepted">Chưa tiếp nhận yêu cầu</option>
                     </select>
                   </label>
-                  <button class="ip-api-button small" type="submit">Xác nhận cho Auto xét lại</button>
+                  <button class="ip-api-button small" type="submit">Xác nhận kết quả</button>
                 </form>
               </details>
               {% endif %}

@@ -31,13 +31,15 @@ class ProviderError(RuntimeError):
     """
 
     def __init__(self, message: str, *, kind: str = "error", retry_after: Optional[int] = None,
-                 status_code: Optional[int] = None, not_sent: bool = False, detail: str = ""):
+                 status_code: Optional[int] = None, not_sent: bool = False, detail: str = "",
+                 job_id: Optional[str] = None):
         super().__init__(message)
         self.kind = kind
         self.retry_after = retry_after
         self.status_code = status_code
         self.not_sent = not_sent
         self.detail = detail
+        self.job_id = job_id
 
     def diagnostic(self) -> str:
         parts = [self.kind]
@@ -165,8 +167,18 @@ class LalaLightsailProvider(IpChangeProvider):
             raise ProviderError("provider rate limited", kind="rate_limited", retry_after=retry_after,
                                 status_code=status)
         if status == 409:
+            body = self._body(response)
+            code = body.get("code") if isinstance(body, dict) else None
+            if isinstance(body, dict) and code is None and isinstance(body.get("error"), dict):
+                code = body["error"].get("code")
+            code = code.strip().lower() if isinstance(code, str) else None
+            # Only report recognized machine-readable hints. Free-form error
+            # text can contain credentials and doesn't establish retry safety.
+            detail = code if code in ("request_in_progress", "job_in_progress",
+                                      "idempotency_conflict", "idempotency_key_reused") else ""
             raise ProviderError("provider conflict", kind="conflict", retry_after=retry_after,
-                                status_code=status)
+                                status_code=status, detail=detail,
+                                job_id=explicit_scalar_job_id(body))
         if status in (401, 403):
             raise ProviderError("provider token rejected", kind="invalid_token", status_code=status)
         if status >= 500:
@@ -194,16 +206,19 @@ def new_idempotency_key() -> str:
 
 
 def explicit_scalar_job_id(body: Any) -> Optional[str]:
-    """Return only an explicit string or integer job value.
+    """Return an unambiguous top-level scalar job identifier.
 
     A nested object is not traversed because the provider's actual ``job``
     schema has not been verified.  Such responses remain NEEDS_VERIFICATION.
     """
     if not isinstance(body, dict):
         return None
-    job = body.get("job")
-    if type(job) in (str, int) and str(job).strip():
-        value = str(job).strip()
+    ids = {
+        str(value).strip() for value in (body.get("job"), body.get("job_id"))
+        if type(value) in (str, int) and str(value).strip()
+    }
+    if len(ids) == 1:
+        value = ids.pop()
         if len(value) <= 256 and all(char.isprintable() for char in value):
             return value
     return None

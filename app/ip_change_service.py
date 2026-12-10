@@ -23,13 +23,14 @@ AUTO_INTERVAL = timedelta(hours=24)
 AUTO_LIMIT = 6
 AUTO_MAX_ACTIVE = 5
 COOLDOWN = timedelta(minutes=5)
+POLL_INTERVAL = timedelta(seconds=30)
 PROBE_MAX_AGE = timedelta(seconds=120)
 VERIFICATION_MAX_AGE = timedelta(minutes=10)
 IPV4_CONFIRM_MAX_AGE = timedelta(seconds=90)
 VN_TZ = timezone(timedelta(hours=7), name="Asia/Ho_Chi_Minh")
 ACTIVE_STATES = (
     "PENDING", "SUBMITTING", "SUBMITTED", "POLLING", "REBOOTING",
-    "NEEDS_VERIFICATION", "RECOVERY_APPROVED", "VERIFIED_PENDING_DNS",
+    "NEEDS_VERIFICATION", "RECOVERY_APPROVED", "VERIFIED_PENDING_DNS", "POST_RETRY_WAIT",
 )
 OBSERVABLE_STATES = ACTIVE_STATES[1:]
 SLOT_STATES = ("SUBMITTING", "SUBMITTED", "POLLING", "REBOOTING", "VERIFIED_PENDING_DNS")
@@ -192,6 +193,21 @@ def migrate_auto_holds(conn):
     conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,'1')", (AUTO_HOLD_MIGRATION,))
 
 
+def resume_legacy_job_polls(conn):
+    migration = "ip_change_job_polls_v106"
+    if conn.execute("SELECT 1 FROM settings WHERE key=?", (migration,)).fetchone():
+        return
+    conn.execute("""UPDATE servers AS s SET ip_change_poll_after=ip_change_token_verified_at
+        WHERE ip_change_status='NEEDS_VERIFICATION' AND ip_change_provider_job_id<>''
+          AND ip_change_token_verified_at IS NOT NULL AND ip_change_token_rejected=0
+          AND (ip_change_last_error IS NULL OR ip_change_last_error=?)
+          AND EXISTS (SELECT 1 FROM ip_change_history h WHERE h.server_id=s.id
+              AND h.idempotency_key IS s.ip_change_idempotency_key
+              AND h.message='Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4.')""",
+                 (SUSPECT_KEY_MESSAGE,))
+    conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,'1')", (migration,))
+
+
 def protect_legacy_retry(main, conn, row, now):
     if (row["ip_change_status"] != "RETRY_WAIT"
             or str(row["ip_change_last_error"] or "").startswith(UNSENT_PREFIX)):
@@ -210,13 +226,15 @@ def protect_legacy_retries(main, conn):
         protect_legacy_retry(main, conn, row, now)
 
 
-def _transition(conn, row, status, message, now, *, job_id=None, retry_at=None, error=False):
+def _transition(conn, row, status, message, now, *, job_id=None, retry_at=None, poll_at=None, error=False):
     # A later response may impose a shorter delay than the one already stored.
     retry_at = max(filter(None, (_parse(retry_at), _parse(row["ip_change_retry_after"]))), default=None)
     conn.execute("""UPDATE servers SET ip_change_status=?,ip_change_provider_job_id=?,
-                    ip_change_retry_after=?,ip_change_last_error=? WHERE id=?""",
-                 (status, job_id, retry_at.isoformat() if retry_at else None, message if error else None, row["id"]))
-    _insert_history(conn, row, status, message, now, job_id)
+                    ip_change_retry_after=?,ip_change_poll_after=?,ip_change_last_error=? WHERE id=?""",
+                 (status, job_id, retry_at.isoformat() if retry_at else None, poll_at,
+                  message if error else None, row["id"]))
+    if status != row["ip_change_status"] or not poll_at or (error and message != row["ip_change_last_error"]):
+        _insert_history(conn, row, status, message, now, job_id)
     if status not in ACTIVE_STATES and row["ip_change_status"] in ACTIVE_STATES:
         _release_key(conn, row)
 
@@ -238,9 +256,11 @@ def request_problem(row, now, *, manual=False):
     IPv4.  The Auto 6/24h quota is never consulted here: it only gates Auto.
     """
     status = row["ip_change_status"]
-    if status == "RECOVERY_APPROVED" or status in (RUNNING_STATES if manual else ACTIVE_STATES):
+    if status in (RUNNING_STATES if manual else ACTIVE_STATES):
         return "VPS đang có tác vụ đổi IPv4 cần xử lý."
     if status == "NEEDS_VERIFICATION":
+        if row["ip_change_provider_job_id"] and row["ip_change_poll_after"] and not row["ip_change_seen_ip"]:
+            return "Job cũ chưa được xác minh. Hãy đối soát với provider trước khi đổi IPv4 thủ công."
         # The earlier POST may still be executing at the provider. Manual may
         # only take over once the window has passed AND the VPS is back online
         # with a heartbeat newer than that POST (still reporting the old IPv4,
@@ -275,7 +295,7 @@ def _queue(conn, row, mode, now, message="Đã xếp hàng yêu cầu đổi IPv
     conn.execute("""UPDATE servers SET ip_change_status='PENDING',ip_change_mode=?,
                     ip_change_idempotency_key=?,ip_change_blocked_ip=?,
                     ip_change_provider_job_id=NULL,ip_change_seen_ip=NULL,
-                    ip_change_last_error=NULL,ip_change_retry_after=NULL WHERE id=?""",
+                    ip_change_last_error=NULL,ip_change_retry_after=NULL,ip_change_poll_after=NULL WHERE id=?""",
                  (mode, key, row["current_ip"], row["id"]))
     _insert_history(conn, dict(row, ip_change_mode=mode, ip_change_idempotency_key=key,
                                ip_change_blocked_ip=row["current_ip"], ip_change_seen_ip=None),
@@ -307,7 +327,7 @@ def start_change(main, server_id):
 
 def recovery_reference(main, row, hold):
     status = row["ip_change_status"]
-    if (not row["ip_change_auto_enabled"] or not _is_ipv4(row["current_ip"])
+    if (not _is_ipv4(row["current_ip"])
             or row["ip_change_provider"] not in PROVIDERS or not row["ip_change_token_enc"]):
         return ""
     if hold:
@@ -359,7 +379,7 @@ def approve_recovery(main, server_id, reference, outcome):
             row = dict(row, ip_change_blocked_ip=row["current_ip"], ip_change_seen_ip=None)
         _transition(conn, row, "RECOVERY_APPROVED", messages[outcome], now,
                     job_id=row["ip_change_provider_job_id"])
-    return True, "Đã ghi nhận đối soát. Auto sẽ xét lại sau khi có heartbeat và China Check mới."
+    return True, "Đã ghi nhận đối soát. Có thể đổi thủ công khi hết thời gian chờ. Auto cần heartbeat và China Check mới."
 
 
 def outbound_quarantine(main, cfg):
@@ -465,7 +485,7 @@ def _auto_mode(main, conn, row, cfg, probe, now, *, after=None):
     return None
 
 
-def _auto_allowed(main, conn, row, cfg, probe, now, *, after=None):
+def _auto_allowed(main, conn, row, cfg, probe, now, *, after=None, replay=False):
     last_seen = _parse(row["last_seen"])
     locked_until = _parse(row["ip_change_auto_locked_until"])
     if (not row["ip_change_auto_enabled"] or row["status"] != "ONLINE"
@@ -473,7 +493,7 @@ def _auto_allowed(main, conn, row, cfg, probe, now, *, after=None):
             or not timedelta(0) <= now - last_seen <= timedelta(seconds=main.OFFLINE_AFTER_SECONDS)
             or not china_auto_enabled(row, cfg)
             or row["dns_status"] in ("ERROR", "MISMATCH") or request_problem(row, now)
-            or (locked_until and now < locked_until)):
+            or (not replay and locked_until and now < locked_until)):
         return False
     if not main.china_family_enabled_for_server(row, "ipv4", cfg):
         return False
@@ -495,7 +515,7 @@ def _auto_allowed(main, conn, row, cfg, probe, now, *, after=None):
                       or row["traffic_last_raw_bytes"] is None
                       or main._bytes_to_gib(row["traffic_month_bytes"]) >= limit):
         return False
-    return _auto_used(conn, row["id"], now) < AUTO_LIMIT
+    return replay or _auto_used(conn, row["id"], now) < AUTO_LIMIT
 
 
 def _token(main, row, now):
@@ -621,7 +641,44 @@ def _claim(main, server_id):
                      (now.isoformat(), now.isoformat() if auto else None,
                       (now + AUTO_INTERVAL).isoformat() if sixth else None, server_id))
         _transition(conn, row, "SUBMITTING", "Đang gửi yêu cầu tới provider.", now)
-        return row, token
+        return dict(row, ip_change_last_request_at=now.isoformat()), token
+
+
+def _claim_post_retry(main, server_id, cfg, probe):
+    with closing(main.db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
+        if row is None or row["ip_change_status"] != "POST_RETRY_WAIT" or row["ip_change_seen_ip"]:
+            return None
+        now = datetime.now(timezone.utc)
+        wait_until = request_wait_until(row)
+        if wait_until and now < wait_until:
+            return None
+        auto = row["ip_change_mode"] in ("auto", "auto_dns")
+        candidate = dict(row, ip_change_status="IDLE")
+        token = _token(main, row, now)
+        owner = _key_owner(row)
+        reservation_key = _key_reservation(main, token) if token else None
+        reservation = conn.execute("SELECT value FROM settings WHERE key=?", (reservation_key,)).fetchone()
+        if (not reservation or reservation[0] != owner + POST_STARTED_SUFFIX
+                or not wait_until or now - wait_until > VERIFICATION_MAX_AGE
+                or row["current_ip"] != row["ip_change_blocked_ip"]
+                or _token_conflict(main, conn, row, token)
+                or request_problem(candidate, now, manual=True)
+                or (auto and not _auto_allowed(main, conn, candidate, cfg, probe, now, replay=True))):
+            _hold_auto(conn, row)
+            _transition(conn, row, "NEEDS_VERIFICATION",
+                        "Điều kiện gửi lại chưa đạt. Chờ xác minh kết quả POST trước.", now, error=True)
+            return None
+        if auto and _auto_active_count(conn) >= AUTO_MAX_ACTIVE:
+            return None
+        # Reuse the grant and token reservation. The worker consumes the
+        # reservation again immediately before issuing this same-key POST.
+        conn.execute("UPDATE settings SET value=? WHERE key=?", (owner, reservation_key))
+        conn.execute("UPDATE servers SET ip_change_last_request_at=? WHERE id=?",
+                     (now.isoformat(), server_id))
+        _transition(conn, row, "SUBMITTING", "Đang gửi lại với cùng mã yêu cầu.", now)
+        return dict(row, ip_change_last_request_at=now.isoformat()), token
 
 
 def _finish(main, row, expected, status, message, *, token_rejected=False, token_verified=False,
@@ -632,6 +689,11 @@ def _finish(main, row, expected, status, message, *, token_rejected=False, token
         fresh = conn.execute("""SELECT * FROM servers WHERE id=? AND ip_change_status=?
                                AND ip_change_idempotency_key IS ?""",
                              (row["id"], expected, row["ip_change_idempotency_key"])).fetchone()
+        if (fresh is not None and expected in ("POLLING", "NEEDS_VERIFICATION")
+                and (fresh["ip_change_token_enc"] != row["ip_change_token_enc"]
+                     or fresh["ip_change_provider"] != row["ip_change_provider"]
+                     or fresh["ip_change_poll_after"] != row["ip_change_poll_after"])):
+            fresh = None
         if fresh is None and hold_auto:
             # A credential change or manual takeover can supersede the state
             # while HTTP is in flight. Keep the error tied to the old attempt.
@@ -673,7 +735,8 @@ def _post_guard(main, row, token):
         conn.execute("BEGIN IMMEDIATE")
         fresh = conn.execute("SELECT * FROM servers WHERE id=?", (row["id"],)).fetchone()
         if (fresh is None or fresh["ip_change_status"] != "SUBMITTING"
-                or fresh["ip_change_idempotency_key"] != row["ip_change_idempotency_key"]):
+                or fresh["ip_change_idempotency_key"] != row["ip_change_idempotency_key"]
+                or fresh["ip_change_last_request_at"] != row["ip_change_last_request_at"]):
             return "", ""
         reservation = conn.execute("SELECT value FROM settings WHERE key=?", (reservation_key,)).fetchone()
         if not reservation or reservation[0] != owner:
@@ -696,31 +759,45 @@ def _post_guard(main, row, token):
 
 
 def _submit(main, row, token):
+    replay = row["ip_change_status"] == "POST_RETRY_WAIT"
     blocked, why = _post_guard(main, row, token)
     if blocked is not None:
         if blocked:
-            _finish(main, row, "SUBMITTING", blocked, why, error=blocked != "CANCELLED")
+            _finish(main, row, "SUBMITTING", "NEEDS_VERIFICATION" if replay else blocked,
+                    why, error=replay or blocked != "CANCELLED", hold_auto=replay)
         return
     try:
         response = LalaLightsailProvider().request_change(token, row["ip_change_idempotency_key"])
     except ProviderError as exc:
-        # A proven-unsent request can be retried by the normal Auto claim.
-        # Explicit credential rejection blocks the invalid key separately.
-        # Reconcile every POST whose application remains uncertain.
-        status = {"invalid_token": "INVALID_TOKEN"}.get(
-            exc.kind, "RETRY_WAIT" if exc.not_sent else "NEEDS_VERIFICATION")
+        status = "NEEDS_VERIFICATION"
+        job_id = exc.job_id if exc.kind == "conflict" and exc.job_id and token not in exc.job_id else None
+        if job_id:
+            status = "POLLING"
+        elif exc.kind == "invalid_token":
+            status = "INVALID_TOKEN"
+        elif not replay:
+            if exc.kind in ("timeout", "rate_limited"):
+                status = "POST_RETRY_WAIT"
+            elif exc.not_sent:
+                status = "RETRY_WAIT"
         base = {
             "INVALID_TOKEN": "Provider từ chối API Token. Hãy nhập Token mới.",
             "RETRY_WAIT": UNSENT_PREFIX + " Sẽ thử lại sau thời gian chờ.",
+            "POST_RETRY_WAIT": "Sẽ gửi lại một lần với cùng Idempotency-Key sau thời gian chờ.",
+            "POLLING": "Provider báo xung đột và trả Job ID. Sẽ kiểm tra tác vụ bằng GET.",
         }.get(status, "Chưa rõ kết quả POST. Chờ heartbeat xác minh IPv4.")
+        if exc.kind == "conflict" and not job_id:
+            base = ("Chưa rõ kết quả POST. Provider báo xung đột với mã lỗi nhận diện được."
+                    if exc.detail else "Chưa rõ kết quả POST. Provider chưa nêu nguyên nhân xung đột.")
         # Diagnostics hold only the error kind, HTTP status and exception class
         # names (see ProviderError.diagnostic); never URLs, headers or token.
         message = f"{base} [Chẩn đoán: {exc.diagnostic()}]"
         _finish(main, row, "SUBMITTING", status, message, error=True,
-                hold_auto=status == "NEEDS_VERIFICATION",
+                hold_auto=status == "NEEDS_VERIFICATION" or (replay and status == "INVALID_TOKEN"),
+                job_id=job_id, token_verified=bool(job_id),
                 token_rejected=exc.kind == "invalid_token",
-                retry_at=(_retry_at(exc.retry_after)
-                           if exc.kind == "rate_limited" or exc.not_sent or exc.retry_after is not None else None))
+                retry_at=(_retry_at(exc.retry_after) if status in ("POST_RETRY_WAIT", "RETRY_WAIT")
+                          or exc.kind == "rate_limited" or exc.retry_after is not None else None))
         return
     except Exception:
         _finish(main, row, "SUBMITTING", "NEEDS_VERIFICATION",
@@ -742,9 +819,10 @@ def _submit(main, row, token):
 
 def _poll_one(main, row, now):
     job_id = row["ip_change_provider_job_id"]
+    expected = row["ip_change_status"]
     token = _token(main, row, now)
     if not token:
-        _finish(main, row, "POLLING", "NEEDS_VERIFICATION",
+        _finish(main, row, expected, "NEEDS_VERIFICATION",
                 "API Token đã hết hạn hoặc không sử dụng được. Chờ heartbeat.", job_id=job_id, error=True)
         return
     if not row["ip_change_token_verified_at"]:
@@ -753,34 +831,43 @@ def _poll_one(main, row, now):
         # to the old key. Never query it with another key, and never let a
         # reply to that query pass or fail the new key (the provider gives no
         # identifier tying a key to a VPS or job).
-        _finish(main, row, "POLLING", "NEEDS_VERIFICATION",
+        _finish(main, row, expected, "NEEDS_VERIFICATION",
                 "API Token đã đổi khi tác vụ đang chạy. Không dùng Token mới để hỏi Job cũ. Chờ heartbeat.",
                 job_id=job_id, error=True)
         return
     try:
         response = LalaLightsailProvider().get_job(token, job_id)
     except ProviderError as exc:
-        if exc.kind in ("timeout", "network", "rate_limited", "temporary"):
-            _finish(main, row, "POLLING", "POLLING", "Chưa đọc được kết quả GET. Sẽ kiểm tra lại.",
-                    job_id=job_id, retry_at=_retry_at(exc.retry_after), error=True, hold_auto=True)
+        if exc.kind in ("timeout", "network", "rate_limited", "temporary", "conflict"):
+            _finish_poll(main, row, "Chưa đọc được kết quả GET. Sẽ kiểm tra lại.",
+                         retry_after=exc.retry_after, error=True)
             return
         message = ("Provider từ chối API Token. Chờ heartbeat." if exc.kind == "invalid_token"
                    else "Provider từ chối truy vấn Job. Chờ heartbeat.")
-        _finish(main, row, "POLLING", "NEEDS_VERIFICATION", message, job_id=job_id, error=True,
+        _finish(main, row, expected, "NEEDS_VERIFICATION", message, job_id=job_id, error=True,
                 token_rejected=exc.kind == "invalid_token", hold_auto=True,
                 retry_at=_retry_at(exc.retry_after) if exc.retry_after is not None else None)
     except Exception:
-        _finish(main, row, "POLLING", "POLLING", "Lỗi ngoài dự kiến khi gọi GET. Sẽ kiểm tra lại.",
-                job_id=job_id, retry_at=_retry_at(None), error=True, hold_auto=True)
+        _finish_poll(main, row, "Lỗi ngoài dự kiến khi gọi GET. Sẽ kiểm tra lại.", error=True)
     else:
-        if not response.ok:
-            _finish(main, row, "POLLING", "POLLING", "Provider chưa xác nhận truy vấn Job.",
-                    job_id=job_id, retry_at=_retry_at(response.retry_after), error=True, hold_auto=True)
-            return
-        _finish(main, row, "POLLING", "NEEDS_VERIFICATION",
-                "Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4.",
-                job_id=job_id, token_verified=True,
-                retry_at=_retry_at(response.retry_after) if response.retry_after else None)
+        message = ("Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4." if response.ok
+                   else "Provider chưa xác nhận truy vấn Job.")
+        _finish_poll(main, row, message, retry_after=response.retry_after, error=not response.ok)
+
+
+def _finish_poll(main, row, message, *, retry_after=None, error=False):
+    now = datetime.now(timezone.utc)
+    expected = row["ip_change_status"]
+    delay = COOLDOWN if error else POLL_INTERVAL
+    warning = row["ip_change_last_error"] == SUSPECT_KEY_MESSAGE
+    started = _parse(row["ip_change_last_request_at"])
+    expired = started and now - started >= VERIFICATION_MAX_AGE
+    _finish(main, row, expected, expected if error and not expired else "NEEDS_VERIFICATION",
+            SUSPECT_KEY_MESSAGE if warning else message,
+            job_id=row["ip_change_provider_job_id"], token_verified=not error,
+            poll_at=(now + delay).isoformat(),
+            retry_at=(now + timedelta(seconds=retry_after)).isoformat() if retry_after is not None else None,
+            error=error or warning, hold_auto=error)
 
 
 def _verification_states(main, conn, row, cfg, probe, now):
@@ -830,7 +917,9 @@ def _warn_ip_unchanged(main, row, now):
     service ever switches Auto back on. Without a Job ID (timeout, lost
     response) the outcome is simply "not verified" and Auto is left alone.
     """
-    message = SUSPECT_KEY_MESSAGE if row["ip_change_provider_job_id"] else UNVERIFIED_MESSAGE
+    confirmed_job = row["ip_change_provider_job_id"] and (
+        not row["ip_change_poll_after"] or row["ip_change_last_error"] in (None, SUSPECT_KEY_MESSAGE))
+    message = SUSPECT_KEY_MESSAGE if confirmed_job else UNVERIFIED_MESSAGE
     started, seen = _parse(row["ip_change_last_request_at"]), _parse(row["last_seen"])
     if (row["ip_change_last_error"] in (message, KEY_REPLACED_MESSAGE) or row["ip_change_token_rejected"]
             or row["ip_change_seen_ip"]
@@ -851,7 +940,7 @@ def _warn_ip_unchanged(main, row, now):
         if message == SUSPECT_KEY_MESSAGE:
             conn.execute("UPDATE servers SET ip_change_auto_enabled=0 WHERE id=?", (row["id"],))
         _transition(conn, fresh, "NEEDS_VERIFICATION", message, now,
-                    job_id=fresh["ip_change_provider_job_id"], error=True)
+                    job_id=fresh["ip_change_provider_job_id"], poll_at=fresh["ip_change_poll_after"], error=True)
     return True
 
 
@@ -871,7 +960,7 @@ def key_change_problem(row, now):
     status = row["ip_change_status"]
     if status not in ACTIVE_STATES:
         return ""
-    if status == "POLLING" or status in VERIFICATION_STATES:
+    if status in ("POLLING", "POST_RETRY_WAIT") or status in VERIFICATION_STATES:
         started = _parse(row["ip_change_last_request_at"])
         if started and now - started >= VERIFICATION_MAX_AGE:
             return ""
@@ -889,17 +978,18 @@ def release_stale_task(conn, row, now):
     NEEDS_VERIFICATION when credentials change. Caller holds the write transaction.
     """
     status = row["ip_change_status"]
-    if status != "POLLING" and status not in VERIFICATION_STATES:
+    if status not in ("POLLING", "POST_RETRY_WAIT") and status not in VERIFICATION_STATES:
         return ""
     job_id = row["ip_change_provider_job_id"]
-    if status in ("POLLING", "RECOVERY_APPROVED"):
-        if status == "RECOVERY_APPROVED":
+    if status in ("POLLING", "POST_RETRY_WAIT", "RECOVERY_APPROVED"):
+        if status != "POLLING":
             _hold_auto(conn, row)
         _transition(conn, row, "NEEDS_VERIFICATION", KEY_REPLACED_MESSAGE, now, job_id=job_id, error=True)
         return "NEEDS_VERIFICATION"
     if row["ip_change_last_error"] != KEY_REPLACED_MESSAGE:
         _insert_history(conn, row, status, KEY_REPLACED_MESSAGE, now, job_id)
-    conn.execute("UPDATE servers SET ip_change_last_error=? WHERE id=?", (KEY_REPLACED_MESSAGE, row["id"]))
+    conn.execute("UPDATE servers SET ip_change_last_error=?,ip_change_poll_after=NULL WHERE id=?",
+                 (KEY_REPLACED_MESSAGE, row["id"]))
     return status
 
 
@@ -923,10 +1013,22 @@ def task_warning(row):
 def _reconcile(main, row, cfg, probe, now):
     status = row["ip_change_status"]
     job_id = row["ip_change_provider_job_id"]
+    if status in ("SUBMITTED", "REBOOTING") and job_id:
+        _finish(main, row, status, "POLLING", "Tiếp tục kiểm tra Job ID bằng GET.", job_id=job_id)
+        return True
     if status in ("SUBMITTING", "SUBMITTED", "REBOOTING") or (status == "POLLING" and not job_id):
         # Only the elected worker can get here, with no POST in flight.
         _finish(main, row, status, "NEEDS_VERIFICATION",
                 "Tác vụ bị gián đoạn. Chờ heartbeat xác minh IPv4.", job_id=job_id, error=True, hold_auto=True)
+        return True
+    started = _parse(row["ip_change_last_request_at"])
+    if (status == "POLLING" and started and now - started >= VERIFICATION_MAX_AGE
+            and not row["ip_change_seen_ip"]
+            and any(deadline and now < deadline for deadline in
+                    map(_parse, (row["ip_change_retry_after"], row["ip_change_poll_after"])))):
+        _finish(main, row, status, "NEEDS_VERIFICATION",
+                "Chưa xác minh được IPv4 trong thời hạn. Vẫn kiểm tra Job bằng GET.",
+                job_id=job_id, poll_at=row["ip_change_poll_after"] or now.isoformat(), error=True, hold_auto=True)
         return True
     if status == "NEEDS_VERIFICATION" and _warn_ip_unchanged(main, row, now):
         return True
@@ -954,7 +1056,7 @@ def _reconcile(main, row, cfg, probe, now):
                         now, job_id=job_id, error=True)
         elif states and all(state == "OK" for state in states):
             _transition(conn, fresh, "VERIFIED", "Đã xác minh kết nối IPv4 mới.", now, job_id=job_id)
-        elif status in SLOT_STATES and expired:
+        elif (status in SLOT_STATES or status == "POST_RETRY_WAIT") and expired:
             _transition(conn, fresh, "NEEDS_VERIFICATION",
                         "Không nhận được kết quả kiểm tra IPv4 mới trong thời hạn xác minh.",
                         now, job_id=job_id, error=True)
@@ -988,7 +1090,8 @@ def _worker_cycle(main):
     with closing(main.db()) as conn:
         rows = conn.execute("""SELECT * FROM servers
             WHERE ip_change_status IN ('PENDING','SUBMITTING','SUBMITTED','POLLING',
-                                      'REBOOTING','NEEDS_VERIFICATION','RECOVERY_APPROVED','VERIFIED_PENDING_DNS')
+                                      'REBOOTING','NEEDS_VERIFICATION','RECOVERY_APPROVED','VERIFIED_PENDING_DNS',
+                                      'POST_RETRY_WAIT')
                OR (ip_change_auto_enabled=1 AND ip_change_provider<>'' AND status='ONLINE' AND EXISTS (
                    SELECT 1 FROM ip_change_mainland_evidence e WHERE e.server_id=servers.id
                      AND e.tested_ip=servers.current_ip AND e.result='BLOCKED'
@@ -1016,21 +1119,22 @@ def _worker_cycle(main):
             with closing(main.db()) as conn:
                 slots = max(0, AUTO_MAX_ACTIVE - _auto_active_count(conn))
             continue
-        if status == "POLLING":
+        if status == "POLLING" or (status == "NEEDS_VERIFICATION" and row["ip_change_poll_after"]):
             retry_at = _parse(row["ip_change_retry_after"])
-            if not retry_at or now >= retry_at:
+            poll_at = _parse(row["ip_change_poll_after"])
+            if all(not deadline or now >= deadline for deadline in (retry_at, poll_at)):
                 _poll_one(main, row, now)
                 with closing(main.db()) as conn:
                     slots = max(0, AUTO_MAX_ACTIVE - _auto_active_count(conn))
                 continue
-        elif status == "PENDING" or (slots > 0 and (status == "RECOVERY_APPROVED" or status not in ACTIVE_STATES)):
-            item = _claim(main, row["id"])
+        elif status in ("PENDING", "POST_RETRY_WAIT") or (
+                slots > 0 and (status == "RECOVERY_APPROVED" or status not in ACTIVE_STATES)):
+            item = (_claim_post_retry(main, row["id"], cfg, probe) if status == "POST_RETRY_WAIT"
+                    else _claim(main, row["id"]))
             if item:
                 claimed.append(item)
                 if item[0]["ip_change_mode"] in ("auto", "auto_dns"):
                     slots -= 1
-                if slots <= 0:
-                    break
     if claimed:
         # Reserve up to five lifecycle slots, but serialize provider POSTs until
         # lala.gg publishes a documented concurrency limit. Each reservation
