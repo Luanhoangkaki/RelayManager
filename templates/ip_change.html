@@ -152,7 +152,25 @@
               </div>
             </td>
             <td data-label="Tác vụ"><span class="ip-api-task {{'active' if s.task_active else ''}}">{{s.task_label}}</span>
-              {% if s.warning %}<small class="ip-api-warning" data-kind="{{s.warning[0]}}" role="status">{{s.warning[1]}}</small>{% endif %}</td>
+              {% if s.warning %}<small class="ip-api-warning" data-kind="{{s.warning[0]}}" role="status">{{s.warning[1]}}</small>{% endif %}
+              {% if s.recovery_reference %}
+              <details>
+                <summary>Khôi phục Auto</summary>
+                <form method="post" action="{{url_for('ip_change_recovery', server_id=s.id)}}">
+                  <input type="hidden" name="csrf_token" value="{{csrf}}">
+                  <input type="hidden" name="attempt" value="{{s.recovery_reference}}">
+                  <label>Xác nhận của provider
+                    <select name="provider_outcome" required>
+                      <option value="">Chọn kết quả đối soát</option>
+                      <option value="finished">Đã kết thúc, IP không đổi</option>
+                      <option value="not_accepted">Chưa tiếp nhận yêu cầu</option>
+                    </select>
+                  </label>
+                  <button class="ip-api-button small" type="submit">Xác nhận cho Auto xét lại</button>
+                </form>
+              </details>
+              {% endif %}
+            </td>
             <td data-label="Thao tác">
               <div class="ip-api-row-actions">
                 <button type="button" class="ip-api-icon-button" data-configure title="Cấu hình API" aria-label="Cấu hình API {{s.name}}">{{icon('edit')}}</button>

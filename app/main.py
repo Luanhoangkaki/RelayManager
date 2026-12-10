@@ -1225,6 +1225,7 @@ def ensure_schema():
     """)
     ip_change_service.migrate_attempts(conn)
     ip_change_service.protect_legacy_retries(sys.modules[__name__],conn)
+    ip_change_service.migrate_auto_holds(conn)
     conn.commit()
     conn.close()
 
@@ -7947,6 +7948,8 @@ IP_CHANGE_TASK_LABELS = {
     "IDLE": "Chưa có tác vụ", "PENDING": "Đang xếp hàng", "SUBMITTING": "Đang gửi yêu cầu",
     "SUBMITTED": "Đã gửi yêu cầu", "POLLING": "Đã có Job ID", "REBOOTING": "Đang khởi động lại",
     "NEEDS_VERIFICATION": "Chờ xác minh IPv4", "VERIFIED_PENDING_DNS": "Chờ kiểm tra kết nối",
+    "RECOVERY_APPROVED": "Đã đối soát · chờ điều kiện Auto",
+    "RECOVERY_REVIEWED": "Đã đối soát lượt cũ",
     "VERIFIED": "Đã xác minh IPv4", "NEW_IP_BLOCKED": "IPv4 mới bị chặn",
     "RETRY_WAIT": "Đang chờ thử lại", "INVALID_TOKEN": "Token bị từ chối",
     "TOKEN_UNAVAILABLE": "Token không sử dụng được", "CANCELLED": "Đã hủy",
@@ -7981,6 +7984,7 @@ def ip_change_page():
     with closing(db()) as conn:
         rows = conn.execute("SELECT * FROM servers ORDER BY name COLLATE NOCASE, id").fetchall()
         daily, recent = ip_change_service.auto_usage(conn, now)
+        holds = ip_change_service.auto_holds(conn)
         recheck = set()
         for row in rows:
             lock = ip_change_service._parse(row["ip_change_auto_locked_until"])
@@ -7996,6 +8000,8 @@ def ip_change_page():
         counts["expiring"] += state == "expiring"
         counts["auto"] += bool(row["ip_change_auto_enabled"])
         task = row["ip_change_status"] or "IDLE"
+        hold = holds.get(row["id"])
+        task_label = "Cần đối soát Auto" if hold and task == "RETRY_WAIT" else IP_CHANGE_TASK_LABELS.get(task, task)
         lock_until = ip_change_service._parse(row["ip_change_auto_locked_until"])
         wait_until = ip_change_service.request_wait_until(row)
         locked = bool(lock_until and now < lock_until)
@@ -8026,9 +8032,10 @@ def ip_change_page():
             expiry_days=(max(0, int((expiry - now).total_seconds() // 86400)) if expiry else None),
             expiry_class=("expired" if expiry and now >= expiry else "warning" if expiry and expiry - now <= timedelta(days=7) else "ok" if expiry else "unknown"),
             auto=bool(row["ip_change_auto_enabled"]),
-            task_label=IP_CHANGE_TASK_LABELS.get(task, task), task_active=task in ip_change_service.ACTIVE_STATES,
+            task_label=task_label, task_active=task in ip_change_service.ACTIVE_STATES,
             warning=ip_change_service.task_warning(row),
             request_problem=ip_change_service.request_problem(row, now, manual=True),
+            recovery_reference=ip_change_service.recovery_reference(sys.modules[__name__], row, hold),
             auto_used=used, auto_today=daily.get(row["id"], 0), auto_grant_expiries=grants,
             auto_locked_until=lock_until.isoformat() if locked else "",
             auto_wait_until=wait_until.isoformat() if wait_until and now < wait_until else "",
@@ -8266,6 +8273,20 @@ def ip_change_request(server_id):
         if queued:
             ip_change_service.wake_worker(sys.modules[__name__], queued=True)
         flash(message)
+    return redirect(url_for("ip_change_page", server=server_id, _anchor=f"ip-vps-{server_id}"))
+
+
+@app.post("/servers/<int:server_id>/ip-change/recovery")
+@login_required
+def ip_change_recovery(server_id):
+    if not _ip_change_csrf_ok():
+        abort(403)
+    approved, message = ip_change_service.approve_recovery(
+        sys.modules[__name__], server_id, request.form.get("attempt", ""),
+        request.form.get("provider_outcome", ""))
+    if approved:
+        ip_change_service.wake_worker(sys.modules[__name__], queued=True)
+    flash(message)
     return redirect(url_for("ip_change_page", server=server_id, _anchor=f"ip-vps-{server_id}"))
 
 

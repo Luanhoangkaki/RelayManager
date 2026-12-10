@@ -164,6 +164,9 @@ class LalaLightsailProvider(IpChangeProvider):
         if status == 429:
             raise ProviderError("provider rate limited", kind="rate_limited", retry_after=retry_after,
                                 status_code=status)
+        if status == 409:
+            raise ProviderError("provider conflict", kind="conflict", retry_after=retry_after,
+                                status_code=status)
         if status in (401, 403):
             raise ProviderError("provider token rejected", kind="invalid_token", status_code=status)
         if status >= 500:
