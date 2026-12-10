@@ -14,16 +14,68 @@ from math import ceil
 from typing import Any, Mapping, Optional
 
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 
 LALA_API_URL = "https://lala.gg/modules/addons/lightsailIpChange/api.php"
 
 
 class ProviderError(RuntimeError):
-    def __init__(self, message: str, *, kind: str = "error", retry_after: Optional[int] = None):
+    """Provider call failure.
+
+    ``not_sent`` is True only when the HTTP request provably never left this
+    host (TCP connect failed or timed out). Every other transport failure is
+    ambiguous: the provider may or may not have executed the request.
+    ``detail`` holds only exception class names / an HTTP status, never
+    exception text, URLs or headers, so it is safe to store in history.
+    """
+
+    def __init__(self, message: str, *, kind: str = "error", retry_after: Optional[int] = None,
+                 status_code: Optional[int] = None, not_sent: bool = False, detail: str = ""):
         super().__init__(message)
         self.kind = kind
         self.retry_after = retry_after
+        self.status_code = status_code
+        self.not_sent = not_sent
+        self.detail = detail
+
+    def diagnostic(self) -> str:
+        parts = [self.kind]
+        if self.status_code is not None:
+            parts.append("HTTP %d" % self.status_code)
+        if self.detail:
+            parts.append(self.detail)
+        return ", ".join(parts)
+
+
+def _connect_failure(exc: Exception) -> str:
+    """Return a class name when ``exc`` proves no request bytes were sent, else ''.
+
+    Only a failed/timed-out TCP connect (including DNS resolution) qualifies.
+    Read timeouts, resets/aborts after connect, TLS, proxy and unknown errors
+    are NOT proof and stay ambiguous.
+    """
+    if isinstance(exc, requests.ConnectTimeout):
+        return "ConnectTimeout"
+    if isinstance(exc, (requests.exceptions.ProxyError, requests.exceptions.SSLError)):
+        return ""
+    if isinstance(exc, requests.ConnectionError) and exc.args:
+        reason = exc.args[0]
+        if isinstance(reason, MaxRetryError):
+            reason = reason.reason
+        if isinstance(reason, NewConnectionError):
+            return type(reason).__name__
+    return ""
+
+
+def _exception_names(exc: Exception) -> str:
+    names = [type(exc).__name__]
+    reason = exc.args[0] if exc.args else None
+    if isinstance(reason, MaxRetryError):
+        reason = reason.reason
+    if isinstance(reason, BaseException) and type(reason).__name__ not in names:
+        names.append(type(reason).__name__)
+    return "/".join(names)
 
 
 @dataclass(frozen=True)
@@ -99,21 +151,29 @@ class LalaLightsailProvider(IpChangeProvider):
                 json=payload, timeout=timeout, allow_redirects=False,
             )
         except requests.Timeout as exc:
-            raise ProviderError("provider timeout", kind="timeout") from exc
+            not_sent = _connect_failure(exc)
+            raise ProviderError("provider timeout", kind="timeout", not_sent=bool(not_sent),
+                                detail=_exception_names(exc)) from exc
         except requests.RequestException as exc:
-            raise ProviderError("provider network error", kind="network") from exc
+            not_sent = _connect_failure(exc)
+            raise ProviderError("provider network error", kind="network", not_sent=bool(not_sent),
+                                detail=_exception_names(exc)) from exc
 
         retry_after = self._retry_after(response)
-        if response.status_code == 429:
-            raise ProviderError("provider rate limited", kind="rate_limited", retry_after=retry_after)
-        if response.status_code in (401, 403):
-            raise ProviderError("provider token rejected", kind="invalid_token")
-        if response.status_code >= 500:
-            raise ProviderError("provider unavailable", kind="temporary", retry_after=retry_after)
-        if response.status_code >= 400:
-            raise ProviderError("provider request rejected", kind="rejected")
-        if not 200 <= response.status_code < 300:
-            raise ProviderError("provider returned an unexpected HTTP status", kind="temporary")
+        status = response.status_code
+        if status == 429:
+            raise ProviderError("provider rate limited", kind="rate_limited", retry_after=retry_after,
+                                status_code=status)
+        if status in (401, 403):
+            raise ProviderError("provider token rejected", kind="invalid_token", status_code=status)
+        if status >= 500:
+            raise ProviderError("provider unavailable", kind="temporary", retry_after=retry_after,
+                                status_code=status)
+        if status >= 400:
+            raise ProviderError("provider request rejected", kind="rejected", status_code=status)
+        if not 200 <= status < 300:
+            raise ProviderError("provider returned an unexpected HTTP status", kind="temporary",
+                                status_code=status)
         body = self._body(response)
         return ProviderResponse(isinstance(body, dict) and body.get("ok") is True,
                                 response.status_code, body, retry_after)

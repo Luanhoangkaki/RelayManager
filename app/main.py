@@ -1217,6 +1217,7 @@ def ensure_schema():
         )
     """)
     ip_change_service.migrate_attempts(conn)
+    ip_change_service.protect_legacy_retries(sys.modules[__name__],conn)
     conn.commit()
     conn.close()
 
@@ -4802,9 +4803,13 @@ def cleanup_server_legacy_dns_before_delete(server_id):
 def delete_server(server_id):
     conn = db()
     row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
+    reserved_key = ip_change_service.server_has_reserved_key(conn, server_id)
     conn.close()
     if not row:
         flash("Không tìm thấy VPS.")
+        return redirect(url_for("servers_page"))
+    if reserved_key or row["ip_change_status"] in ip_change_service.OBSERVABLE_STATES:
+        flash("Hãy xác minh hoặc tiếp quản tác vụ đổi IPv4 trước khi xóa VPS.")
         return redirect(url_for("servers_page"))
 
     conn=db(); cycle=_server_group_cycle_busy(conn,row); conn.close()
@@ -4847,6 +4852,11 @@ def delete_server(server_id):
     fresh=conn.execute("SELECT * FROM servers WHERE id=?",(server_id,)).fetchone()
     if not fresh:
         conn.rollback(); conn.close(); flash("VPS đã không còn tồn tại.")
+        return redirect(url_for("servers_page"))
+    if (fresh["ip_change_status"] in ip_change_service.OBSERVABLE_STATES
+            or ip_change_service.server_has_reserved_key(conn, server_id)):
+        conn.rollback(); conn.close()
+        flash("Hãy xác minh hoặc tiếp quản tác vụ đổi IPv4 trước khi xóa VPS.")
         return redirect(url_for("servers_page"))
     if _server_group_cycle_busy(conn,fresh):
         conn.rollback(); conn.close(); flash("Chưa thể xóa VPS: Controller vừa bắt đầu chu kỳ DNS. Hãy chờ rồi thử lại.")
@@ -7239,6 +7249,7 @@ def ip_change_page():
             expiry_class=("expired" if expiry and now >= expiry else "warning" if expiry and expiry - now <= timedelta(days=7) else "ok" if expiry else "unknown"),
             auto=bool(row["ip_change_auto_enabled"]),
             task_label=IP_CHANGE_TASK_LABELS.get(task, task), task_active=task in ip_change_service.ACTIVE_STATES,
+            warning=ip_change_service.task_warning(row),
             request_problem=ip_change_service.request_problem(row, now, manual=True),
             auto_used=used, auto_today=daily.get(row["id"], 0), auto_grant_expiries=grants,
             auto_locked_until=lock_until.isoformat() if locked else "",
@@ -7289,6 +7300,9 @@ def _ip_change_assert_token_owners(conn, assignments):
     owners = dict(assignments)
     if len(owners) != len(assignments):
         raise ValueError("Mỗi VPS phải dùng một API Token riêng.")
+    for token, server_id in assignments:
+        if ip_change_service.key_reserved_by_other(sys.modules[__name__], conn, server_id, token):
+            raise ValueError("API Token còn thuộc tác vụ chưa xác minh của VPS khác.")
     for row in conn.execute("SELECT id,ip_change_token_enc FROM servers WHERE ip_change_token_enc<>''"):
         token = decrypt_text(row["ip_change_token_enc"])
         if token and token in owners and owners[token] != row["id"]:
@@ -7296,11 +7310,23 @@ def _ip_change_assert_token_owners(conn, assignments):
 
 
 def _ip_change_save(conn, row, provider, token, issued_on, auto):
+    row=ip_change_service.protect_legacy_retry(sys.modules[__name__],conn,row,datetime.now(timezone.utc))
     current_cipher = row["ip_change_token_enc"]
     replace_token = bool(token and token != decrypt_text(current_cipher))
     changing_provider = provider != _ip_change_provider(row["ip_change_provider"])
-    if (replace_token or changing_provider) and row["ip_change_status"] in ("PENDING", "SUBMITTING"):
-        raise ValueError("Hãy chờ gửi xong yêu cầu trước khi thay đổi provider hoặc Token.")
+    released = ""
+    if replace_token or changing_provider:
+        # The caller holds BEGIN IMMEDIATE and ``row`` was read inside it, so a
+        # claim (PENDING -> SUBMITTING) cannot interleave with this check.
+        now = datetime.now(timezone.utc)
+        problem = ip_change_service.key_change_problem(row, now)
+        if problem:
+            raise ValueError(problem)
+        released = ip_change_service.release_stale_task(conn, row, now)
+        if released:
+            ip_change_service.protect_previous_key(sys.modules[__name__], conn, row)
+            # The earlier request's outcome is still unknown: the form can never switch Auto on here.
+            auto = bool(auto and row["ip_change_auto_enabled"])
     if issued_on and not (current_cipher or token):
         raise ValueError("Cần lưu API Token trước khi xác nhận ngày tạo.")
     if auto and (not provider or not (current_cipher or token)):
@@ -7328,7 +7354,7 @@ def _ip_change_save(conn, row, provider, token, issued_on, auto):
             created = stamp.isoformat()
             expires = (stamp + timedelta(days=90)).isoformat()
 
-    status = row["ip_change_status"]
+    status = released or row["ip_change_status"]
     if replace_token and status in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE"):
         status = "IDLE"
     conn.execute("""UPDATE servers SET ip_change_provider=?,ip_change_auto_enabled=?,

@@ -151,7 +151,8 @@
                 <small class="ip-api-auto-today">Hôm nay (VN) <b>{{s.auto_today}}</b></small>
               </div>
             </td>
-            <td data-label="Tác vụ"><span class="ip-api-task {{'active' if s.task_active else ''}}">{{s.task_label}}</span></td>
+            <td data-label="Tác vụ"><span class="ip-api-task {{'active' if s.task_active else ''}}">{{s.task_label}}</span>
+              {% if s.warning %}<small class="ip-api-warning" data-kind="{{s.warning[0]}}" role="status">{{s.warning[1]}}</small>{% endif %}</td>
             <td data-label="Thao tác">
               <div class="ip-api-row-actions">
                 <button type="button" class="ip-api-icon-button" data-configure title="Cấu hình API" aria-label="Cấu hình API {{s.name}}">{{icon('edit')}}</button>
