@@ -8033,7 +8033,7 @@ def ip_change_page():
         ipv4 = row["current_ip"] if ip_change_service._is_ipv4(row["current_ip"]) else ""
         servers.append(dict(
             id=row["id"], name=row["name"] or f"VPS #{row['id']}", online=row["status"] == "ONLINE",
-            ip=ipv4, china_check_enabled=row["china_check_enabled"], **_vps_china_display(row, cfg),
+            status=row["status"], ip=ipv4, china_probe_active=china_check_active(row, cfg), **_vps_china_display(row, cfg),
             local=(row["local_code"] or "").strip().upper(),
             actual=(row["actual_location_code"] or "").strip().upper(),
             provider=_ip_change_provider(row["ip_change_provider"]),
