@@ -4774,16 +4774,33 @@ def _china_display_sample(row, family, source, cfg, now):
         if received - observed <= window:
             return state if now - observed <= window and evidence.get("state") == state else "UNKNOWN"
 
-    # The stock outbound Agent reports only the destination. The IPv4 marker
-    # is stamped at receipt. After any rotation it cannot prove the source IP,
-    # even when the delayed POST arrives outside Auto IP's quarantine.
-    if row["previous_ip" if v4 else "previous_ipv6"]:
-        return "UNKNOWN"
     if v4:
         marker = row["ip_change_probe_ip" if source == "probe" else "ip_change_outbound_ip"]
         if marker != ip:
             return "UNKNOWN"
-    elif source != "outbound":
+    elif source != "outbound" or row["previous_ipv6"]:
+        return "UNKNOWN"
+    if v4 and row["previous_ip"]:
+        if source != "outbound":
+            return "UNKNOWN"
+        # Older installations can have the heartbeat boundary but no A epoch.
+        if since is None:
+            since = ip_change_service._parse(row["ip_change_ip_since"])
+        if since is None:
+            return "UNKNOWN"
+        age_at_receipt = (received - since).total_seconds()
+        # outbound_quarantine is capped at 300s. Long-stable addresses do
+        # not need to parse the target pool on each page render.
+        if age_at_receipt <= 300 and age_at_receipt <= ip_change_service.outbound_quarantine(sys.modules[__name__], cfg):
+            return "UNKNOWN"
+        # Heartbeat resets both streaks on rotation. The stock Agent checks
+        # serially. Discount one possibly in-flight measurement, including
+        # when it arrives beyond the quarantine. A lone receipt cannot qualify.
+        if state == "OK" and (row["china_outbound_recover_count"] or 0) >= 2:
+            return state
+        threshold = max(1, min(10, int(cfg.get("china_target_fail_threshold", 3) or 3)))
+        if state == "BLOCKED" and (row["china_outbound_fail_count"] or 0) > threshold:
+            return state
         return "UNKNOWN"
     return state
 
@@ -8625,9 +8642,14 @@ def china_target_report():
         new_status="BLOCKED" if new_fail>=fail_threshold else "SUSPECT"
 
     now=captured.isoformat()
+    stored_recover = new_recover
+    if reachable and not is_v6 and sample is None and row["previous_ip"] and recover_threshold == 1:
+        # Keep the second consecutive success for display in the existing
+        # heartbeat-reset streak. Publication and API thresholds stay the same.
+        stored_recover = min(old_recover + 1, 2)
     conn.execute(f"""UPDATE servers SET {status_field}=?,{fail_field}=?,{recover_field}=?,
                      {last_field}=?,{latency_field}=?,{target_field}=?,{note_field}=?,updated_at=? WHERE id=?""",
-                 (new_status,new_fail,new_recover,now,latency,target,note,now,row["id"]))
+                 (new_status,new_fail,stored_recover,now,latency,target,note,now,row["id"]))
     if not is_v6:
         # The v102 Auto IP path applies its existing outbound quarantine to
         # this compatibility marker. Auto Lock only reads verified samples.

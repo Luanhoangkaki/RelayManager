@@ -147,3 +147,65 @@ def test_heartbeat_rotation_late_legacy_outbound_and_existing_probe_report(panel
     report = client.post("/api/v1/probe/report", headers=probe, json=dict(server_uuid=target(), reachable=True))
     assert report.json["china_status"] == "OK"
     check_views(panel, blocked=False, family="V4", status="NORMAL", ipv4="NORMAL")
+
+
+@pytest.mark.parametrize("reachable,label", [(True, "NORMAL"), (False, "BLOCKED")])
+def test_legacy_outbound_requalifies_after_rotation(panel, monkeypatch, reachable, label):
+    start = datetime.now(timezone.utc)
+    clock = start
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(panel, "datetime", Clock)
+    cfg = panel.load_settings()
+    cfg.update(china_target_fail_threshold=2, china_target_recover_threshold=1,
+               china_target_pool_v4="192.0.2.1|443", china_target_interval=15)
+    wait = ip_change_service.outbound_quarantine(panel, cfg)
+    client = panel.app.test_client()
+    auth = {"Authorization": "Bearer agent"}
+    update(panel, agent_token_hash=hashlib.sha256(b"agent").hexdigest())
+
+    def report():
+        response = client.post("/api/v1/china-target/report", headers=auth,
+                               json=dict(server_uuid="test", family="ipv4", reachable=reachable))
+        assert response.status_code == 200
+        if reachable:
+            assert response.json["recover_count"] == 1
+
+    def verify(expected):
+        check_views(panel, blocked=expected == "BLOCKED", family="V4", status=expected, ipv4=expected)
+
+    def rotate(ip):
+        payload = dict(server_uuid="test", ip=ip)
+        assert client.post("/api/v1/heartbeat", json=payload, headers=auth).json["ip_changed"]
+
+    report()
+    report()
+    verify(label)
+    rotate("192.0.2.15")
+    verify("UNKNOWN")
+    # Even a full streak received inside quarantine must never age into OK/BLOCKED.
+    for seconds in (1, 16, 31):
+        clock = start + timedelta(seconds=seconds)
+        report()
+    clock = start + timedelta(seconds=wait + 1)
+    verify("UNKNOWN")
+
+    rotate("192.0.2.16")
+    clock += timedelta(seconds=wait + 1)
+    report()  # one delayed old result, despite a new receipt-time IP marker
+    verify("UNKNOWN")
+    clock += timedelta(seconds=15)
+    report()
+    if not reachable:
+        verify("UNKNOWN")  # one possibly old failure cannot contribute to the threshold
+        clock += timedelta(seconds=15)
+        report()
+    verify(label)
+    clock += timedelta(seconds=121)
+    assert client.post("/api/v1/heartbeat", json=dict(server_uuid="test", ip="192.0.2.16"),
+                       headers=auth).json["ok"]
+    verify("UNKNOWN")
