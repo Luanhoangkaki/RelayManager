@@ -242,7 +242,7 @@ body.dark .ip-api-kpi[data-tone="cyan"] { --tile: #103f50; --tile-ink: #a0e9ff; 
 [data-china-status] { color: var(--ip-status-gray); white-space: nowrap; }
 [data-china-status="BLOCKED"] { color: var(--theme-red); }
 [data-china-status="NORMAL"] { color: var(--theme-green); }
-[data-china-status="UNKNOWN"] { color: var(--theme-orange); }
+:is([data-china-status="UNKNOWN"], [data-china-status="SUSPECT"], [data-china-status="RECOVERING"], [data-china-status="NO_PORT"]) { color: var(--theme-orange); }
 .ip-api-pill[data-state="expiring"] { color: var(--theme-orange); background: var(--theme-orange-bg); }
 .ip-api-masked { display: block; max-width: 100%; overflow: hidden; white-space: nowrap; color: var(--ip-muted); font-size: 14px; letter-spacing: .08em; }
 .ip-api-token { display: inline-block; max-width: 180px; overflow-wrap: anywhere; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }

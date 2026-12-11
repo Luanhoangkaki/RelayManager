@@ -120,8 +120,7 @@
               </div>
             </th>
             <td data-label="China Check">
-              {% set china_label = 'UNKNOWN' if s.china_display_status in ('SUSPECT', 'RECOVERING', 'NO_PORT') else s.china_display_status %}
-              <span data-china-status="{{china_label}}">{{china_label}}</span>
+              <span data-china-status="{{s.china_display_status}}">{{s.china_display_status}}</span>
             </td>
             <td data-label="Provider / Token">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}
               {% if s.token_saved %}<span class="ip-api-masked" aria-label="Token đã lưu" title="Token đã lưu">********</span>{% endif %}</td>

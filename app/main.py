@@ -4805,10 +4805,8 @@ def _china_display_sample(row, family, source, cfg, now):
     return state
 
 
-def _vps_china_display(row, cfg, now, *, ipv4_only=False):
+def _vps_china_display(row, cfg, now):
     families = china_check_families_for_server(row, cfg)
-    if ipv4_only:
-        families = tuple(f for f in families if f == "ipv4")
     sources = []
     if china_check_active(row, cfg):
         sources.append("probe")
@@ -8053,6 +8051,7 @@ def _ip_change_api_state(row, now):
 @app.get("/ip-change")
 @login_required
 def ip_change_page():
+    refresh_offline_statuses(sync_dns=False)
     now = datetime.now(timezone.utc)
     today = now.astimezone(IP_CHANGE_TIMEZONE).date()
     _, midnight = ip_change_service.vietnam_day_bounds(today)
@@ -8073,7 +8072,7 @@ def ip_change_page():
     for row in rows:
         state, expiry = _ip_change_api_state(row, now)
         task = row["ip_change_status"] or "IDLE"
-        china = _vps_china_display(row, cfg, china_now, ipv4_only=True)
+        china = _vps_china_display(row, cfg, china_now)
         warning = ip_change_service.task_warning(row)
         reason = row["ip_change_last_error"] or (warning[1] if warning else "")
         summary, _, diagnostic = reason.partition("[Chẩn đoán:")
@@ -8112,10 +8111,9 @@ def ip_change_page():
             quota_note = f"Còn {remaining} lượt"
         else:
             quota_note = "Sẵn sàng" if probe else "Chờ probe đại lục"
-        ipv4 = row["current_ip"] if ip_change_service._is_ipv4(row["current_ip"]) else ""
         servers.append(dict(
             id=row["id"], name=row["name"] or f"VPS #{row['id']}", online=row["status"] == "ONLINE",
-            status=row["status"], ip=ipv4, **china,
+            status=row["status"], ip=row["current_ip"] or "", **china,
             facets=" ".join(key for key, matches in facets.items() if matches),
             local=(row["local_code"] or "").strip().upper(),
             actual=(row["actual_location_code"] or "").strip().upper(),

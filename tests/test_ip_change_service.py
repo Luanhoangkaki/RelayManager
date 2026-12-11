@@ -468,7 +468,7 @@ def test_legacy_probe_cannot_authorize_auto_even_after_ipv4_changes(scenario):
     assert s.run() == "IDLE"
     s.update("ip_change_probe_ip=?,china_last_check=?", "203.0.113.12", "2000-01-01T00:00:00+00:00")
     assert s.run() == "IDLE"
-    assert s.probe(False).json["china_status"] == "BLOCKED"
+    assert s.probe(False).json["reason"] == "legacy_result_without_family_or_target_reference"
     assert s.run() == "IDLE"
     assert s.row()["ip_change_last_auto_at"] is None
     assert not s.calls
@@ -516,8 +516,8 @@ def test_outbound_report_read_before_heartbeat_cannot_block_new_ipv4_for_auto(sc
                 assert s.heartbeat().json["ip_changed"]
             finally:
                 resume_report.set()
-            assert old_report.result(5).json["status"] == "BLOCKED"
-    assert s.row()["ip_change_outbound_ip"] == "203.0.113.11"
+            assert old_report.result(5).json["reason"] == "address_changed_during_report"
+    assert not s.row()["ip_change_outbound_ip"]
     assert s.run() == "IDLE"
     assert report().json["status"] == "BLOCKED"
     assert s.row()["ip_change_outbound_ip"] == "203.0.113.12"

@@ -401,7 +401,7 @@ def outbound_quarantine(main, cfg):
     return min(300, max(30, len(targets) * 2 * timeout + 15 + interval))
 
 
-def _china_states(main, row, cfg, now, *, after=None):
+def _china_states(main, row, cfg, now, *, after=None, validate_blocked=False):
     if not main.china_family_enabled_for_server(row, "ipv4", cfg):
         return []
     interval = max(5, min(300, int(cfg.get("china_target_interval", 15) or 15)))
@@ -422,7 +422,11 @@ def _china_states(main, row, cfg, now, *, after=None):
         if (checked_ip == row["current_ip"] and checked_at
                 and (after is None or after < checked_at <= now)
                 and now - checked_at <= timedelta(seconds=max_age)):
-            states.append(row[f"{prefix}_status"])
+            state = row[f"{prefix}_status"]
+            if validate_blocked and state == "BLOCKED":
+                source = "probe" if prefix == "china" else "outbound"
+                state = main._china_display_sample(row, "A", source, cfg, now)
+            states.append(state)
         else:
             states.append("UNKNOWN")
     return states
@@ -466,6 +470,12 @@ def _auto_used(conn, server_id, now):
         (server_id, (now - AUTO_INTERVAL).isoformat(), now.isoformat())).fetchone()[0]
 
 
+def _auto_dns_blocked(main, conn, row, cfg, now, *, after=None):
+    snapshot = conn.execute(main._CHINA_DISPLAY_SELECT + " WHERE servers.id=?", (row["id"],)).fetchone()
+    return snapshot is not None and "BLOCKED" in _china_states(
+        main, snapshot, cfg, now, after=after, validate_blocked=True)
+
+
 def _auto_mode(main, conn, row, cfg, probe, now, *, after=None):
     """Return the eligible Auto source without changing DNS state.
 
@@ -480,7 +490,7 @@ def _auto_mode(main, conn, row, cfg, probe, now, *, after=None):
             conn, row, probe, now, after=mainland_after,
             ports=main._ip_change_probe_ports(row, cfg)) == "BLOCKED"):
         return "auto"
-    if "BLOCKED" in _china_states(main, row, cfg, now, after=after):
+    if _auto_dns_blocked(main, conn, row, cfg, now, after=after):
         return "auto_dns"
     return None
 
@@ -747,8 +757,18 @@ def _post_guard(main, row, token):
             return "CANCELLED", "API Token hoặc provider đã thay đổi sau khi cấp quyền. Không gửi yêu cầu."
         if fresh["current_ip"] != fresh["ip_change_blocked_ip"]:
             return "CANCELLED", "IPv4 đã thay đổi trước khi gửi yêu cầu."
-        if fresh["ip_change_mode"] in ("auto", "auto_dns") and auto_hold(conn, fresh["id"]):
-            return "CANCELLED", "Auto đang bị khóa, cần đối soát lượt lỗi trước."
+        if fresh["ip_change_mode"] in ("auto", "auto_dns"):
+            if auto_hold(conn, fresh["id"]):
+                return "CANCELLED", "Auto đang bị khóa, cần đối soát lượt lỗi trước."
+            cfg = main.load_settings()
+            now = datetime.now(timezone.utc)
+            if fresh["ip_change_mode"] == "auto_dns":
+                blocked = _auto_dns_blocked(main, conn, fresh, cfg, now)
+            else:
+                blocked = _mainland_result(conn, fresh, main.ip_change_mainland_probe(), now,
+                                           ports=main._ip_change_probe_ports(fresh, cfg)) == "BLOCKED"
+            if not blocked:
+                return "CANCELLED", "IPv4 hiện tại không còn kết quả BLOCKED hợp lệ."
         if _token_conflict(main, conn, fresh, token):
             return "TOKEN_UNAVAILABLE", DUPLICATE_TOKEN_MESSAGE
         # Consume this claim before HTTP starts. If the worker dies here, the

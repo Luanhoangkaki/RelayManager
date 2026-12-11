@@ -102,4 +102,16 @@ def test_management_page_filters_history_and_themes(panel):
             assert row.locator("[data-history]").is_visible()
         page.set_viewport_size({"width": 390, "height": 844})
         assert page.locator(".ip-api-table-wrap").evaluate("el => el.clientWidth < el.scrollWidth")
+        with closing(panel.db()) as conn, conn:
+            conn.execute("UPDATE servers SET current_ip='192.0.2.25', previous_ip=current_ip WHERE id=1")
+        assert page.locator('[data-kpi="blocked"]').inner_text() == "1"
+        loads = calls.count("/ip-change")
+        page.locator(".ip-api-button.refresh").click()
+        playwright.expect(row.locator(".ip-api-address")).to_have_text("192.0.2.25")
+        assert calls.count("/ip-change") == loads + 1
+        assert row.locator("[data-china-status]").inner_text() == "UNKNOWN"
+        assert page.locator('[data-kpi="blocked"]').inner_text() == "0"
+        before = len(calls)
+        page.locator('[data-filter-kpi="blocked"]').click()
+        assert visible.count() == 0 and len(calls) == before
         browser.close()
