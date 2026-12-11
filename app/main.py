@@ -8023,9 +8023,15 @@ def ip_change_page():
             quota_note = f"Còn {remaining} lượt"
         else:
             quota_note = "Sẵn sàng" if probe else "Chờ probe đại lục"
+        ipv4 = row["current_ip"] if ip_change_service._is_ipv4(row["current_ip"]) else ""
+        china_status = _china_publication_state(row, "A", "probe")
+        if china_status not in ("DISABLED", "OFF", "NO_IP") and (
+            not ipv4 or (row["ip_change_probe_ip"] and row["ip_change_probe_ip"] != ipv4)
+        ):
+            china_status = "UNKNOWN"
         servers.append(dict(
             id=row["id"], name=row["name"] or f"VPS #{row['id']}", online=row["status"] == "ONLINE",
-            ip=row["current_ip"] if ip_change_service._is_ipv4(row["current_ip"]) else "",
+            ip=ipv4, china_status=china_status,
             local=(row["local_code"] or "").strip().upper(),
             actual=(row["actual_location_code"] or "").strip().upper(),
             provider=_ip_change_provider(row["ip_change_provider"]),

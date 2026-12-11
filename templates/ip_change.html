@@ -91,11 +91,11 @@
     </div>
     <div class="ip-api-table-wrap">
       <table class="ip-api-table">
-        <colgroup><col class="pick"><col class="server"><col class="ipv4"><col class="prov"><col class="token">
+        <colgroup><col class="pick"><col class="server"><col class="ipv4"><col class="china"><col class="prov"><col class="token">
           <col class="state"><col class="expiry"><col class="auto"><col class="auto-usage"><col class="task"><col class="actions"></colgroup>
         <thead><tr>
           <th scope="col"><input id="ip-api-pick-all" type="checkbox" aria-label="Chọn các VPS đang hiển thị"></th>
-          <th scope="col">VPS</th><th scope="col">IPv4 hiện tại</th><th scope="col">Provider</th>
+          <th scope="col">VPS</th><th scope="col">IPv4 hiện tại</th><th scope="col">China Check</th><th scope="col">Provider</th>
           <th scope="col">Token</th><th scope="col">Trạng thái API</th><th scope="col">Hạn dự kiến</th>
           <th scope="col">Auto</th><th scope="col" title="Giới hạn trong 24 giờ và thống kê hôm nay theo giờ Việt Nam">Lượt Auto</th><th scope="col">Tác vụ</th><th scope="col">Thao tác</th>
         </tr></thead>
@@ -120,6 +120,7 @@
               </div>
             </th>
             <td data-label="IPv4" class="ip-api-address">{{s.ip or '—'}}</td>
+            <td data-label="China Check"><span class="ip-api-pill" data-china-status="{{s.china_status}}">{{s.china_status}}</span></td>
             <td data-label="Provider">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}</td>
             <td data-label="Token">{% if s.token_saved %}<span class="ip-api-masked" aria-label="Token đã lưu" title="Token đã lưu">********</span>{% else %}—{% endif %}</td>
             <td data-label="Trạng thái API"><span class="ip-api-pill" data-state="{{s.api_state}}">{{api_labels[s.api_state]}}</span></td>
@@ -182,7 +183,7 @@
             </td>
           </tr>
           <tr id="ip-history-{{s.id}}" class="ip-api-history-row" hidden>
-            <td colspan="11">
+            <td colspan="12">
               <details class="ip-api-history">
                 <summary>Lịch sử đổi IPv4 · {{s.name}}</summary>
                 <div class="ip-api-history-controls">

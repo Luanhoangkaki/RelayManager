@@ -175,15 +175,16 @@ body.dark .ip-api-kpi[data-tone="cyan"] { --tile: #103f50; --tile-ink: #a0e9ff; 
 .ip-api-table-wrap { border-top: 1px solid var(--ip-line); overflow: auto; border-radius: 0 0 15px 15px; }
 .ip-api-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
 .ip-api-table .pick { width: 3.5%; }
-.ip-api-table .server { width: 14.5%; }
+.ip-api-table .server { width: 12%; }
 .ip-api-table .ipv4 { width: 10%; }
+.ip-api-table .china { width: 7.5%; }
 .ip-api-table .prov { width: 7%; }
 .ip-api-table .token { width: 5.5%; }
-.ip-api-table .state { width: 11%; }
+.ip-api-table .state { width: 9%; }
 .ip-api-table .expiry { width: 8%; }
 .ip-api-table .auto { width: 6.6%; }
-.ip-api-table .auto-usage { width: 12%; }
-.ip-api-table .task { width: 9.9%; }
+.ip-api-table .auto-usage { width: 10%; }
+.ip-api-table .task { width: 8.9%; }
 .ip-api-table .actions { width: 12%; }
 .ip-api-table :is(th, td) {
   padding: 10px clamp(4px, .55vw, 10px);
@@ -231,8 +232,9 @@ body.dark .ip-api-kpi[data-tone="cyan"] { --tile: #103f50; --tile-ink: #a0e9ff; 
 }
 .ip-api-warning:is([data-kind="duplicate"], [data-kind="invalid"]) { color: var(--theme-red); }
 .ip-api-pill[data-state="unverified"], .ip-api-task.active { color: var(--ip-blue); background: var(--ip-blue-bg); }
-.ip-api-pill[data-state="valid"] { color: var(--theme-green); background: var(--theme-green-bg); }
-.ip-api-pill:is([data-state="error"], [data-state="expired"]) { color: var(--theme-red); background: var(--theme-red-bg); }
+.ip-api-pill:is([data-state="valid"], [data-china-status="OK"]) { color: var(--theme-green); background: var(--theme-green-bg); }
+.ip-api-pill:is([data-state="error"], [data-state="expired"], [data-china-status="BLOCKED"]) { color: var(--theme-red); background: var(--theme-red-bg); }
+.ip-api-pill[data-china-status="UNKNOWN"] { color: #525252; background: #e5e5e5; }
 .ip-api-pill[data-state="expiring"] { color: var(--theme-orange); background: var(--theme-orange-bg); }
 .ip-api-masked { display: inline-block; max-width: 100%; overflow: hidden; white-space: nowrap; color: var(--ip-muted); font-size: 14px; letter-spacing: .08em; }
 .ip-api-token { display: inline-block; max-width: 180px; overflow-wrap: anywhere; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
@@ -358,7 +360,7 @@ body.dark .ip-api-auto-usage[data-used="6"] { --ip-quota-fill: #ff637c; }
 
 @media (max-width: 1360px) {
   .ip-api-table .ipv4 { width: 10.8%; }
-  .ip-api-table .server { width: 13.7%; }
+  .ip-api-table .server { width: 11.2%; }
   .ip-api-table .ip-api-address { padding-inline: 5px; font-size: 12px; white-space: nowrap; }
   .ip-api-row-actions { gap: 3px; }
   .ip-api-row-actions .ip-api-icon-button { width: 32px; min-height: 34px; }
@@ -372,7 +374,7 @@ body.dark .ip-api-auto-usage[data-used="6"] { --ip-quota-fill: #ff637c; }
   .ip-api-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .ip-api-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ip-api-search { grid-column: 1 / -1; }
-  .ip-api-table { min-width: 880px; }
+  .ip-api-table { min-width: 960px; }
 }
 @media (max-width: 620px) {
   .ip-api-hero { grid-template-columns: minmax(0, 1fr); min-height: 124px; }
