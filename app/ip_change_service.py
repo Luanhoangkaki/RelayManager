@@ -807,7 +807,10 @@ def _submit(main, row, token):
     if response.retry_after:
         poll_after = (datetime.now(timezone.utc) + timedelta(seconds=response.retry_after)).isoformat()
     if job_id and token not in job_id:
-        _finish(main, row, "SUBMITTING", "POLLING", "Đã nhận Job ID. Chờ kiểm tra và heartbeat.",
+        message = "Đã nhận Job ID. Chờ kiểm tra và heartbeat."
+        if response.job_status:
+            message += f" Trạng thái lala.gg: {response.job_status}."
+        _finish(main, row, "SUBMITTING", "POLLING", message,
                 job_id=job_id, retry_at=poll_after, token_verified=True)
     else:
         _finish(main, row, "SUBMITTING", "NEEDS_VERIFICATION",
@@ -851,6 +854,10 @@ def _poll_one(main, row, now):
     else:
         message = ("Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4." if response.ok
                    else "Provider chưa xác nhận truy vấn Job.")
+        if response.job_status:
+            job = response.body["job"]
+            if "id" not in job or explicit_scalar_job_id(response.body) == job_id:
+                message += f" Trạng thái lala.gg: {response.job_status}."
         _finish_poll(main, row, message, retry_after=response.retry_after, error=not response.ok)
 
 

@@ -4,6 +4,8 @@
   const rows = [...page.querySelectorAll('.ip-api-row')];
   const search = page.querySelector('#ip-api-search');
   const filters = ['local', 'provider', 'state', 'auto'].map(name => page.querySelector('#ip-api-' + name));
+  const kpis = [...page.querySelectorAll('[data-filter-kpi]')];
+  let activeKpi = 'total';
   const pickAll = page.querySelector('#ip-api-pick-all');
   const selectedButton = page.querySelector('[data-assign="selected"]');
   const bulkAuto = page.querySelector('#ip-api-bulk-auto');
@@ -24,7 +26,6 @@
   const quotas = [...page.querySelectorAll('.ip-api-auto-usage')].map(cell => ({
     cell, lock: Date.parse(cell.dataset.lock), wait: Date.parse(cell.dataset.wait),
     expiries: JSON.parse(cell.dataset.expiries).map(Date.parse),
-    segments: [...cell.querySelectorAll('.ip-api-segments > span')],
     count: cell.querySelector('.ip-api-auto-count'), note: cell.querySelector('.ip-api-auto-note'),
     today: cell.querySelector('.ip-api-auto-today b'),
   }));
@@ -53,7 +54,8 @@
       const data = row.dataset;
       const haystack = [data.name, data.ip, data.provider].join(' ').toLocaleLowerCase('vi');
       const show = (!local || data.local === local) && (!provider || (data.provider || '__none') === provider)
-        && (!state || data.state === state) && (!auto || data.auto === auto) && haystack.includes(needle);
+        && (!state || data.state === state) && (!auto || data.auto === auto) && haystack.includes(needle)
+        && (activeKpi === 'total' || data.facets.split(' ').includes(activeKpi));
       row.hidden = !show;
       historyRow(row).hidden = !show || !historyRow(row).querySelector('details').open;
       if (show) matches++;
@@ -105,10 +107,12 @@
       form.elements.ip_change_provider.value = row.dataset.provider;
       form.elements.ip_change_token.placeholder = row.dataset.tokenSaved === 'yes' ? 'Đã lưu · nhập để thay' : 'Nhập API Token';
       form.elements.ip_change_token.value = '';
+      const tokenField = form.elements.ip_change_token;
+      const action = form.action;
       fetch(row.dataset.configUrl.replace('/settings', '/token'), {cache: 'no-store', credentials: 'same-origin'})
         .then(response => response.ok ? response.json() : Promise.reject(new Error('token unavailable')))
-        .then(data => { if (config.open) form.elements.ip_change_token.value = data.token || ''; })
-        .catch(() => { form.elements.ip_change_token.value = ''; });
+        .then(data => { if (config.open && form.action === action && !tokenField.value) tokenField.value = data.token || ''; })
+        .catch(() => {});
       form.elements.ip_change_auto_enabled.checked = row.dataset.auto === 'on';
       const dateNote = dialog.querySelector('[data-existing-date]');
       dateNote.hidden = !row.dataset.issued;
@@ -171,12 +175,11 @@
 
   function updateQuotas() {
     const now = serverStart + performance.now() - clientStart;
-    for (const {cell, lock, wait, expiries, segments, count, note, today} of quotas) {
+    for (const {cell, lock, wait, expiries, count, note, today} of quotas) {
       const locked = now < lock;
       const used = locked ? autoLimit : Math.min(autoLimit, expiries.filter(expiry => expiry > now).length);
       cell.dataset.used = used;
       cell.toggleAttribute('data-locked', locked);
-      for (let i = 0; i < segments.length; i++) segments[i].classList.toggle('filled', i < used);
       count.textContent = used + '/' + autoLimit;
       today.textContent = now < midnight ? cell.dataset.today : '0';
       if (cell.dataset.assigned === 'no') note.textContent = 'Chưa gán API';
@@ -249,9 +252,10 @@
   for (const button of page.querySelectorAll('[data-copy-token]')) {
     button.addEventListener('click', () => copyToken(button.dataset.copyToken, button));
   }
-  for (const button of page.querySelectorAll('[data-copy-input]')) {
-    button.addEventListener('click', () => copyToken(button.previousElementSibling.value, button));
-  }
+  page.addEventListener('click', event => {
+    const button = event.target.closest('[data-copy-input]');
+    if (button) copyToken(button.closest('.ip-api-token-field').querySelector('input').value, button);
+  });
 
   for (const row of rows) {
     const details = historyRow(row).querySelector('details');
@@ -280,6 +284,11 @@
   }
 
   search.addEventListener('input', applyFilters);
+  for (const button of kpis) button.addEventListener('click', () => {
+    activeKpi = button.dataset.filterKpi === activeKpi ? 'total' : button.dataset.filterKpi;
+    for (const card of kpis) card.setAttribute('aria-pressed', String(card.dataset.filterKpi === activeKpi));
+    applyFilters();
+  });
   for (const filter of filters) filter.addEventListener('change', applyFilters);
   pickAll.addEventListener('change', () => {
     for (const row of rows) if (!row.hidden) row.querySelector('.ip-api-pick').checked = pickAll.checked;

@@ -38,19 +38,19 @@
   {% set kpis = [
     ('total', 'Tổng VPS', 'vps-v85/total-icon.webp', 'blue'),
     ('assigned', 'Đã gán API', 'ssh-keys/ssh-key-icon.webp', 'purple'),
-    ('valid', 'API hợp lệ', 'vps-v85/online-icon.webp', 'green'),
-    ('error', 'API lỗi', 'vps-v85/offline-icon.webp', 'red'),
-    ('expiring', 'Sắp hết hạn', 'vps-v85/blocked-icon.webp', 'orange'),
-    ('auto', 'Auto ON', 'vps-v85/list-icon.webp', 'cyan')
+    ('auto', 'Auto ON', 'vps-v85/online-icon.webp', 'green'),
+    ('changing', 'Đang đổi IP', 'vps-v85/list-icon.webp', 'cyan'),
+    ('blocked', 'IP bị chặn', 'vps-v85/blocked-icon.webp', 'orange'),
+    ('failed', 'Tác vụ lỗi', 'vps-v85/offline-icon.webp', 'red')
   ] %}
-  <dl class="ip-api-kpis" aria-label="Thống kê API đổi IPv4">
+  <div class="ip-api-kpis" role="group" aria-label="Lọc theo thống kê">
     {% for key, label, art, tone in kpis %}
-    <div class="ip-api-kpi" data-tone="{{tone}}">
+    <button type="button" class="ip-api-kpi" data-tone="{{tone}}" data-filter-kpi="{{key}}" aria-pressed="{{'true' if key=='total' else 'false'}}">
       <img src="{{url_for('static', filename='images/' ~ art)}}" alt="">
-      <div><dt>{{label}}</dt><dd data-kpi="{{key}}">{{counts[key]}}</dd></div>
-    </div>
+      <span><span class="ip-api-kpi-label">{{label}}</span><b data-kpi="{{key}}">{{counts[key]}}</b></span>
+    </button>
     {% endfor %}
-  </dl>
+  </div>
 
   <section class="ip-api-controls" aria-label="Nhập và lọc API Token">
     <div class="ip-api-toolbar">
@@ -91,18 +91,18 @@
     </div>
     <div class="ip-api-table-wrap">
       <table class="ip-api-table">
-        <colgroup><col class="pick"><col class="server"><col class="ipv4"><col class="china"><col class="prov"><col class="token">
-          <col class="state"><col class="expiry"><col class="auto"><col class="auto-usage"><col class="task"><col class="actions"></colgroup>
+        <colgroup><col class="pick"><col class="server"><col class="china"><col class="prov">
+          <col class="state"><col class="expiry"><col class="auto"><col class="task"><col class="actions"></colgroup>
         <thead><tr>
           <th scope="col"><input id="ip-api-pick-all" type="checkbox" aria-label="Chọn các VPS đang hiển thị"></th>
-          <th scope="col">VPS</th><th scope="col">IPv4 hiện tại</th><th scope="col">China Check</th><th scope="col">Provider</th>
-          <th scope="col">Token</th><th scope="col">Trạng thái API</th><th scope="col">Hạn dự kiến</th>
-          <th scope="col">Auto</th><th scope="col" title="Giới hạn trong 24 giờ và thống kê hôm nay theo giờ Việt Nam">Lượt Auto</th><th scope="col">Tác vụ</th><th scope="col">Thao tác</th>
+          <th scope="col">VPS / IPv4</th><th scope="col">China Check</th><th scope="col">Provider / Token</th>
+          <th scope="col">Trạng thái API</th><th scope="col">Hạn Token</th>
+          <th scope="col">Auto / Lượt</th><th scope="col">Tác vụ</th><th scope="col">Thao tác</th>
         </tr></thead>
         <tbody>
           {% for s in ip_servers %}
           <tr id="ip-vps-{{s.id}}" class="ip-api-row" tabindex="-1"
-              data-server="{{s.id}}" data-name="{{s.name}}" data-ip="{{s.ip}}" data-local="{{s.local or '__none'}}"
+              data-server="{{s.id}}" data-facets="{{s.facets}}" data-name="{{s.name}}" data-ip="{{s.ip}}" data-local="{{s.local or '__none'}}"
               data-provider="{{s.provider}}" data-state="{{s.api_state}}" data-auto="{{'on' if s.auto else 'off'}}"
               data-issued="{{s.issued_on}}" data-token-saved="{{'yes' if s.token_saved else 'no'}}"
               data-config-url="{{url_for('ip_change_settings', server_id=s.id)}}"
@@ -116,19 +116,19 @@
                      alt="Vị trí thực tế {{s.actual}}" title="Vị trí thực tế {{s.actual}}">
                 {% elif s.actual == 'HK' %}{{actual_flag(s.actual)}}
                 {% endif %}
-                <div><strong>{{s.name}}</strong><small><i class="{{'online' if s.online else ''}}"></i>{{'Online' if s.online else 'Offline'}}{% if s.local %} · Local {{s.local}}{% endif %}</small></div>
+                <div><strong>{{s.name}}</strong><span class="ip-api-address">{{s.ip or '—'}}</span><small><i class="{{'online' if s.online else ''}}"></i>{{'Online' if s.online else 'Offline'}}{% if s.local %} · Local {{s.local}}{% endif %}</small></div>
               </div>
             </th>
-            <td data-label="IPv4" class="ip-api-address">{{s.ip or '—'}}</td>
             <td data-label="China Check">
               {% set china_label = 'UNKNOWN' if s.china_display_status in ('SUSPECT', 'RECOVERING', 'NO_PORT') else s.china_display_status %}
               <span data-china-status="{{china_label}}">{{china_label}}</span>
             </td>
-            <td data-label="Provider">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}</td>
-            <td data-label="Token">{% if s.token_saved %}<span class="ip-api-masked" aria-label="Token đã lưu" title="Token đã lưu">********</span>{% else %}—{% endif %}</td>
+            <td data-label="Provider / Token">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}
+              {% if s.token_saved %}<span class="ip-api-masked" aria-label="Token đã lưu" title="Token đã lưu">********</span>{% endif %}</td>
             <td data-label="Trạng thái API"><span class="ip-api-pill" data-state="{{s.api_state}}">{{api_labels[s.api_state]}}</span></td>
-            <td data-label="Hạn dự kiến" class="ip-api-expiry {{s.expiry_class}}">{% if s.expiry %}<span>{{s.expiry}}</span> · <span>{{s.expiry_days}} ngày</span>{% elif s.token_saved %}<span title="Key cũ chưa có thời hạn">Chưa rõ</span>{% else %}—{% endif %}</td>
+            <td data-label="Hạn Token" class="ip-api-expiry {{s.expiry_class}}">{% if s.expiry %}<span title="Hết hạn dự kiến {{s.expiry}}">{{s.expiry_days}} ngày</span>{% elif s.token_saved %}<span title="Key cũ chưa có thời hạn">Chưa rõ</span>{% else %}—{% endif %}</td>
             <td data-label="Auto">
+              <div class="ip-api-auto-cell">
               <form method="post" action="{{url_for('ip_change_auto')}}">
                 <input type="hidden" name="csrf_token" value="{{csrf}}"><input type="hidden" name="server_id" value="{{s.id}}">
                 <button type="submit" class="ip-api-toggle" name="auto" value="{{'off' if s.auto else 'on'}}"
@@ -137,8 +137,6 @@
                   <span aria-hidden="true"></span>{{'ON' if s.auto else 'OFF'}}
                 </button>
               </form>
-            </td>
-            <td data-label="Lượt Auto">
               <div class="ip-api-auto-usage" data-used="{{s.auto_used}}" data-today="{{s.auto_today}}"
                    data-assigned="{{'no' if s.api_state == 'unassigned' else 'yes'}}"
                    data-lock="{{s.auto_locked_until}}" data-wait="{{s.auto_wait_until}}"
@@ -146,17 +144,15 @@
                    data-expiries='{{s.auto_grant_expiries|tojson}}'>
                 <button type="button" class="ip-api-quota" data-open-history
                         aria-label="Lịch sử lượt Auto của {{s.name}}" aria-expanded="false" aria-controls="ip-history-{{s.id}}">
-                  <span class="ip-api-segments" aria-hidden="true">
-                    {% for i in range(auto_limit) %}<span class="{{'filled' if i < s.auto_used else ''}}"></span>{% endfor %}
-                  </span>
                   <b class="ip-api-auto-count">{{s.auto_used}}/{{auto_limit}}</b>
                 </button>
                 <small class="ip-api-auto-note" title="Auto cần báo cáo đáng tin cậy cho IPv4 hiện tại từ Trung Quốc đại lục.">{{s.auto_quota_note}}</small>
                 <small class="ip-api-auto-today">Hôm nay (VN) <b>{{s.auto_today}}</b></small>
               </div>
+              </div>
             </td>
             <td data-label="Tác vụ"><span class="ip-api-task {{'active' if s.task_active else ''}}">{{s.task_label}}</span>
-              {% if s.warning %}<small class="ip-api-warning" data-kind="{{s.warning[0]}}" role="status">{{s.warning[1]}}</small>{% endif %}
+              {% if s.task_reason %}<small class="ip-api-warning" title="{{s.task_reason}}">{{s.task_summary}}</small>{% endif %}
             </td>
             <td data-label="Thao tác">
               <div class="ip-api-row-actions">
@@ -169,9 +165,21 @@
             </td>
           </tr>
           <tr id="ip-history-{{s.id}}" class="ip-api-history-row" hidden>
-            <td colspan="12">
+            <td colspan="9">
               <details class="ip-api-history">
                 <summary>Lịch sử đổi IPv4 · {{s.name}}</summary>
+                {% if s.recovery_reference %}
+                <form method="post" class="ip-api-history-controls" action="{{url_for('ip_change_recovery', server_id=s.id)}}">
+                  <input type="hidden" name="csrf_token" value="{{csrf}}">
+                  <input type="hidden" name="attempt" value="{{s.recovery_reference}}">
+                  <label>Đối soát tác vụ <select name="provider_outcome" required>
+                    <option value="">Chọn kết quả từ provider</option>
+                    <option value="finished">Đã kết thúc, IP không đổi</option>
+                    <option value="not_accepted">Chưa tiếp nhận yêu cầu</option>
+                  </select></label>
+                  <button class="ip-api-button small" type="submit">Xác nhận kết quả</button>
+                </form>
+                {% endif %}
                 <div class="ip-api-history-controls">
                   <label>Ngày (giờ VN) <input type="date" class="ip-api-history-date" max="{{today}}"></label>
                   <button class="ip-api-button small" type="button" data-history-recent>Gần đây</button>
@@ -197,7 +205,10 @@
         <p class="ip-api-target" data-target></p>
         <input type="hidden" name="csrf_token" value="{{csrf}}">
         <label>Provider <select name="ip_change_provider"><option value="">Tắt provider</option><option value="lala.gg">lala.gg</option></select></label>
-        <label>API Token <input type="text" name="ip_change_token" autocomplete="off" maxlength="4096"><button type="button" class="ip-api-copy" data-copy-input title="Sao chép API Token" aria-label="Sao chép API Token">{{icon('copy')}}</button></label>
+        <div class="ip-api-token-field">
+          <label>API Token <input type="password" name="ip_change_token" autocomplete="off" maxlength="4096"></label>
+          <button type="button" class="ip-api-copy" data-copy-input title="Sao chép API Token" aria-label="Sao chép API Token">{{icon('copy')}}</button>
+        </div>
         <label>Ngày tạo Token đã xác nhận <input type="date" name="ip_change_token_issued_on" max="{{today}}"></label>
         <small data-existing-date hidden></small>
         <small>Chỉ nhập ngày tạo chính xác. Khi thay Token, ngày cũ được bỏ.</small>
@@ -230,7 +241,10 @@
         <option value="">Chọn VPS</option>
         {% for s in ip_servers %}<option value="{{s.id}}">{{s.name}} · #{{s.id}}{% if s.ip %} · {{s.ip}}{% endif %}</option>{% endfor %}
       </select></label>
-      <label>API Token <input type="text" name="token" autocomplete="off" maxlength="4096" required><button type="button" class="ip-api-copy" data-copy-input title="Sao chép API Token" aria-label="Sao chép API Token">{{icon('copy')}}</button></label>
+      <div class="ip-api-token-field">
+        <label>API Token <input type="password" name="token" autocomplete="off" maxlength="4096" required></label>
+        <button type="button" class="ip-api-copy" data-copy-input title="Sao chép API Token" aria-label="Sao chép API Token">{{icon('copy')}}</button>
+      </div>
       <label>Ngày tạo Token <input type="date" name="issued_on" max="{{today}}"></label>
       <button type="button" class="ip-api-icon-button" data-remove-row aria-label="Xóa dòng">{{icon('close')}}</button>
     </div>

@@ -8069,15 +8069,29 @@ def ip_change_page():
             if lock and now >= lock and ip_change_service._mainland_result(conn, row, probe, now, after=lock) == "UNKNOWN":
                 recheck.add(row["id"])
     servers = []
-    counts = dict(total=len(rows), assigned=0, valid=0, error=0, expiring=0, auto=0)
+    counts = dict(total=len(rows), assigned=0, auto=0, changing=0, blocked=0, failed=0)
     for row in rows:
         state, expiry = _ip_change_api_state(row, now)
-        counts["assigned"] += state != "unassigned"
-        counts["valid"] += state == "valid"
-        counts["error"] += state == "error"
-        counts["expiring"] += state == "expiring"
-        counts["auto"] += bool(row["ip_change_auto_enabled"])
         task = row["ip_change_status"] or "IDLE"
+        china = _vps_china_display(row, cfg, china_now, ipv4_only=True)
+        warning = ip_change_service.task_warning(row)
+        reason = row["ip_change_last_error"] or (warning[1] if warning else "")
+        summary, _, diagnostic = reason.partition("[Chẩn đoán:")
+        http_status = re.search(r"\bHTTP [0-9]{3}\b", diagnostic)
+        provider_code = re.search(r"\bprovider_code=([a-z_]+)", diagnostic)
+        if http_status:
+            summary = http_status.group()
+            if provider_code and provider_code[1] not in ("absent", "redacted"):
+                summary += " · " + provider_code[1]
+        facets = {
+            "assigned": state != "unassigned",
+            "auto": bool(row["ip_change_auto_enabled"]),
+            "changing": task in ip_change_service.RUNNING_STATES or task == "VERIFIED_PENDING_DNS",
+            "blocked": china["china_blocked"],
+            "failed": bool(reason) or task in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE", "NEW_IP_BLOCKED"),
+        }
+        for key, matches in facets.items():
+            counts[key] += matches
         hold = holds.get(row["id"])
         task_label = "Cần đối soát Auto" if hold and task == "RETRY_WAIT" else IP_CHANGE_TASK_LABELS.get(task, task)
         lock_until = ip_change_service._parse(row["ip_change_auto_locked_until"])
@@ -8101,7 +8115,8 @@ def ip_change_page():
         ipv4 = row["current_ip"] if ip_change_service._is_ipv4(row["current_ip"]) else ""
         servers.append(dict(
             id=row["id"], name=row["name"] or f"VPS #{row['id']}", online=row["status"] == "ONLINE",
-            status=row["status"], ip=ipv4, **_vps_china_display(row, cfg, china_now, ipv4_only=True),
+            status=row["status"], ip=ipv4, **china,
+            facets=" ".join(key for key, matches in facets.items() if matches),
             local=(row["local_code"] or "").strip().upper(),
             actual=(row["actual_location_code"] or "").strip().upper(),
             provider=_ip_change_provider(row["ip_change_provider"]),
@@ -8112,7 +8127,7 @@ def ip_change_page():
             expiry_class=("expired" if expiry and now >= expiry else "warning" if expiry and expiry - now <= timedelta(days=7) else "ok" if expiry else "unknown"),
             auto=bool(row["ip_change_auto_enabled"]),
             task_label=task_label, task_active=task in ip_change_service.ACTIVE_STATES,
-            warning=ip_change_service.task_warning(row),
+            task_reason=reason, task_summary=summary.strip(),
             request_problem=ip_change_service.request_problem(row, now, manual=True),
             recovery_reference=ip_change_service.recovery_reference(sys.modules[__name__], row, hold),
             auto_used=used, auto_today=daily.get(row["id"], 0), auto_grant_expiries=grants,

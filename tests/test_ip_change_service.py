@@ -129,7 +129,36 @@ def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
 
 
 @pytest.mark.parametrize("reply", [
-    {"ok": True, "job": {"id": "job-object", "status": "completed"}},
+    {"ok": True, "job": {"id": "fixture / job", "status": "queued"}},
+    {"ok": True, "job": "fixture / job"},
+    {"ok": True, "job_id": "fixture / job"},
+])
+def test_202_saves_job_id_and_polls_by_get(scenario, reply):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    key = s.row()["ip_change_idempotency_key"]
+    s.responses.extend([
+        mock_response(202, reply),
+        mock_response(body={"ok": True, "job": {"id": "fixture / job", "status": "completed"}}),
+    ])
+    assert s.run() == "POLLING"
+    assert s.row()["ip_change_provider_job_id"] == "fixture / job"
+    if isinstance(reply.get("job"), dict):
+        assert "queued" in s.history()[0]["message"]
+    assert s.run() == "NEEDS_VERIFICATION"
+    assert "completed" in s.history()[0]["message"]
+    assert s.row()["ip_change_idempotency_key"] == key
+    assert [(method, url) for method, url, _ in s.calls] == [
+        ("POST", LALA_API_URL), ("GET", LALA_API_URL + "?id=fixture%20%2F%20job"),
+    ]
+
+
+@pytest.mark.parametrize("reply", [
+    {"ok": True, "job": {"status": "completed"}},
+    {"ok": True, "job": {"id": False, "status": "queued"}},
+    {"ok": False, "job": {"id": "fixture", "status": "queued"}},
+    {"ok": True, "job": {"id": "first"}, "job_id": "second"},
     {"ok": True}, {"ok": True, "job": None}, {"ok": True, "job": True},
     {"ok": "false", "job": "invalid-envelope"}, ["not-an-envelope"],
 ])
@@ -511,7 +540,7 @@ def test_auth_csrf_confirmation_and_token_lifecycle(scenario):
     assert 'type="password" name="ip_change_token"' not in html
     management = s.client.get("/ip-change").text
     assert s.token not in management and s.row()["ip_change_token_enc"] not in management
-    assert 'type="text" name="ip_change_token"' in management
+    assert 'type="password" name="ip_change_token"' in management
     token_response = s.client.get(f"{s.path}/token")
     assert token_response.json["token"] == s.token
     assert token_response.headers["Cache-Control"] == "no-store"

@@ -1,9 +1,4 @@
-"""Provider adapters for IPv4 replacement APIs.
-
-This module deliberately keeps provider response bodies opaque.  The lala.gg
-API response schema inside ``job`` is not verified, so callers must not infer a
-job id unless the adapter can prove it is an explicit scalar value.
-"""
+"""Provider adapters for IPv4 replacement APIs."""
 from __future__ import annotations
 
 import secrets
@@ -137,6 +132,18 @@ class ProviderResponse:
     retry_after: Optional[int] = None
     response_summary: str = ""
 
+    @property
+    def job_status(self) -> Optional[str]:
+        job = self.body.get("job") if self.ok and isinstance(self.body, dict) else None
+        status = job.get("status") if isinstance(job, dict) else None
+        # Only publish known labels. Provider strings can contain private data.
+        if isinstance(status, str):
+            label = status.strip().lower()
+            if label in ("queued", "pending", "running", "processing", "in_progress",
+                         "completed", "succeeded", "success", "failed", "cancelled", "canceled"):
+                return label
+        return None
+
 
 class IpChangeProvider:
     name = "base"
@@ -236,7 +243,7 @@ class LalaLightsailProvider(IpChangeProvider):
             detail = code if code in _CONFLICT_CODES else ""
             raise ProviderError("provider conflict", kind="conflict", retry_after=retry_after,
                                 status_code=status, detail=detail,
-                                job_id=explicit_scalar_job_id(body))
+                                job_id=explicit_scalar_job_id(body, nested=False))
         if status in (401, 403):
             raise ProviderError("provider token rejected", kind="invalid_token", status_code=status)
         if status >= 500:
@@ -260,16 +267,15 @@ def new_idempotency_key() -> str:
     return secrets.token_hex(16)
 
 
-def explicit_scalar_job_id(body: Any) -> Optional[str]:
-    """Return an unambiguous top-level scalar job identifier.
-
-    A nested object is not traversed because the provider's actual ``job``
-    schema has not been verified.  Such responses remain NEEDS_VERIFICATION.
-    """
+def explicit_scalar_job_id(body: Any, *, nested: bool = True) -> Optional[str]:
+    """Read job.id or a legacy scalar job/job_id. Conflicting IDs are ambiguous."""
     if not isinstance(body, dict):
         return None
+    job = body.get("job")
+    if nested and isinstance(job, dict):
+        job = job.get("id")
     ids = {
-        str(value).strip() for value in (body.get("job"), body.get("job_id"))
+        str(value).strip() for value in (job, body.get("job_id"))
         if type(value) in (str, int) and str(value).strip()
     }
     if len(ids) == 1:
