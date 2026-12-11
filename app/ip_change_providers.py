@@ -6,7 +6,7 @@ job id unless the adapter can prove it is an explicit scalar value.
 """
 from __future__ import annotations
 
-import uuid
+import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -18,6 +18,52 @@ from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 
 LALA_API_URL = "https://lala.gg/modules/addons/lightsailIpChange/api.php"
+_NO_JSON = object()
+_FIELD_NAMES = frozenset((
+    "ok", "success", "job", "job_id", "jobId", "id", "data", "result", "error",
+    "errors", "code", "error_code", "message", "detail", "status", "state",
+    "token", "ip", "ipv4", "key", "idempotency_key",
+))
+_CONFLICT_CODES = frozenset((
+    "request_in_progress", "job_in_progress", "idempotency_conflict", "idempotency_key_reused",
+))
+_DIAGNOSTIC_CODES = _CONFLICT_CODES | {"invalid_token", "rate_limited", "invalid_request",
+                                        "unauthorized", "forbidden"}
+_JSON_TYPES = {dict: "object", list: "array", str: "string", int: "number",
+               float: "number", bool: "boolean", type(None): "null"}
+
+
+def _provider_code(body):
+    if isinstance(body, dict):
+        code = body.get("code")
+        if code is None and isinstance(body.get("error"), dict):
+            code = body["error"].get("code")
+        return code
+    return None
+
+
+def _post_summary(body, code):
+    # Dynamic keys and unrecognized codes can themselves be secrets.
+    if code is None and isinstance(body, dict):
+        code = body.get("error_code")
+    normalized = code.strip().lower() if isinstance(code, str) else None
+    label = normalized if normalized in _DIAGNOSTIC_CODES else ("absent" if code is None else "redacted")
+    fields = []
+
+    def visit(value, path, depth):
+        fields.append(path + "=" + _JSON_TYPES.get(type(value), "unavailable"))
+        if depth >= 3:
+            return
+        if isinstance(value, dict):
+            for name, child in value.items():
+                if len(fields) >= 20:
+                    break
+                visit(child, path + "." + (name if name in _FIELD_NAMES else "*"), depth + 1)
+        elif isinstance(value, list) and value:
+            visit(value[0], path + "[]", depth + 1)
+
+    visit(body, "$", 0)
+    return "provider_code=" + label + ", JSON " + ", ".join(fields)
 
 
 class ProviderError(RuntimeError):
@@ -40,12 +86,15 @@ class ProviderError(RuntimeError):
         self.not_sent = not_sent
         self.detail = detail
         self.job_id = job_id
+        self.response_summary = ""
 
     def diagnostic(self) -> str:
         parts = [self.kind]
         if self.status_code is not None:
             parts.append("HTTP %d" % self.status_code)
-        if self.detail:
+        if self.response_summary:
+            parts.append(self.response_summary)
+        elif self.detail:
             parts.append(self.detail)
         return ", ".join(parts)
 
@@ -86,6 +135,7 @@ class ProviderResponse:
     status_code: int
     body: Any
     retry_after: Optional[int] = None
+    response_summary: str = ""
 
 
 class IpChangeProvider:
@@ -136,8 +186,8 @@ class LalaLightsailProvider(IpChangeProvider):
     def _body(response: Any) -> Any:
         try:
             return response.json()
-        except (ValueError, TypeError):
-            return None
+        except (ValueError, TypeError, RecursionError):
+            return _NO_JSON
 
     def _call(self, method: str, token: str, *, key: Optional[str] = None,
               job_id: Optional[str] = None, timeout: float = 8.0,
@@ -163,19 +213,27 @@ class LalaLightsailProvider(IpChangeProvider):
 
         retry_after = self._retry_after(response)
         status = response.status_code
+        body = self._body(response) if method == "POST" or status == 409 or 200 <= status < 300 else _NO_JSON
+        code = _provider_code(body)
+        summary = _post_summary(body, code) if method == "POST" else ""
+        try:
+            self._check_status(status, retry_after, body, code)
+        except ProviderError as exc:
+            exc.response_summary = summary
+            raise
+        return ProviderResponse(isinstance(body, dict) and body.get("ok") is True,
+                                status, None if body is _NO_JSON else body, retry_after, summary)
+
+    @staticmethod
+    def _check_status(status, retry_after, body, code):
         if status == 429:
             raise ProviderError("provider rate limited", kind="rate_limited", retry_after=retry_after,
                                 status_code=status)
         if status == 409:
-            body = self._body(response)
-            code = body.get("code") if isinstance(body, dict) else None
-            if isinstance(body, dict) and code is None and isinstance(body.get("error"), dict):
-                code = body["error"].get("code")
             code = code.strip().lower() if isinstance(code, str) else None
             # Only report recognized machine-readable hints. Free-form error
             # text can contain credentials and doesn't establish retry safety.
-            detail = code if code in ("request_in_progress", "job_in_progress",
-                                      "idempotency_conflict", "idempotency_key_reused") else ""
+            detail = code if code in _CONFLICT_CODES else ""
             raise ProviderError("provider conflict", kind="conflict", retry_after=retry_after,
                                 status_code=status, detail=detail,
                                 job_id=explicit_scalar_job_id(body))
@@ -189,9 +247,6 @@ class LalaLightsailProvider(IpChangeProvider):
         if not 200 <= status < 300:
             raise ProviderError("provider returned an unexpected HTTP status", kind="temporary",
                                 status_code=status)
-        body = self._body(response)
-        return ProviderResponse(isinstance(body, dict) and body.get("ok") is True,
-                                response.status_code, body, retry_after)
 
     def request_change(self, token: str, idempotency_key: str, timeout: float = 8.0) -> ProviderResponse:
         return self._call("POST", token, key=idempotency_key, timeout=timeout,
@@ -202,7 +257,7 @@ class LalaLightsailProvider(IpChangeProvider):
 
 
 def new_idempotency_key() -> str:
-    return str(uuid.uuid4())
+    return secrets.token_hex(16)
 
 
 def explicit_scalar_job_id(body: Any) -> Optional[str]:

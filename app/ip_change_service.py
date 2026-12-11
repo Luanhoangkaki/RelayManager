@@ -789,8 +789,6 @@ def _submit(main, row, token):
         if exc.kind == "conflict" and not job_id:
             base = ("Chưa rõ kết quả POST. Provider báo xung đột với mã lỗi nhận diện được."
                     if exc.detail else "Chưa rõ kết quả POST. Provider chưa nêu nguyên nhân xung đột.")
-        # Diagnostics hold only the error kind, HTTP status and exception class
-        # names (see ProviderError.diagnostic); never URLs, headers or token.
         message = f"{base} [Chẩn đoán: {exc.diagnostic()}]"
         _finish(main, row, "SUBMITTING", status, message, error=True,
                 hold_auto=status == "NEEDS_VERIFICATION" or (replay and status == "INVALID_TOKEN"),
@@ -813,7 +811,8 @@ def _submit(main, row, token):
                 job_id=job_id, retry_at=poll_after, token_verified=True)
     else:
         _finish(main, row, "SUBMITTING", "NEEDS_VERIFICATION",
-                "POST phản hồi chưa đủ để xác định Job ID. Chờ heartbeat xác minh IPv4.",
+                "POST phản hồi chưa đủ để xác định Job ID. Chờ heartbeat xác minh IPv4. "
+                f"[Chẩn đoán: HTTP {response.status_code}, {response.response_summary}]",
                 retry_at=poll_after, error=True, hold_auto=True)
 
 
