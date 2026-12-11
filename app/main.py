@@ -8074,7 +8074,17 @@ def ip_change_page():
         task = row["ip_change_status"] or "IDLE"
         china = _vps_china_display(row, cfg, china_now)
         warning = ip_change_service.task_warning(row)
-        reason = row["ip_change_last_error"] or (warning[1] if warning else "")
+        hold = holds.get(row["id"])
+        task_label = IP_CHANGE_TASK_LABELS.get(task, task)
+        old_block_resolved = (task == "NEW_IP_BLOCKED" and china["china_display_status"] == "NORMAL"
+                              and china["china_display_family"] in ("V4", "V4+V6"))
+        reason = row["ip_change_last_error"]
+        if old_block_resolved:
+            task_label = "Lượt đổi trước đã kết thúc"
+            reason = None
+        if hold and (task == "RETRY_WAIT" or old_block_resolved):
+            task_label = "Cần đối soát Auto"
+        reason = reason or (warning[1] if warning else "")
         summary, _, diagnostic = reason.partition("[Chẩn đoán:")
         http_status = re.search(r"\bHTTP [0-9]{3}\b", diagnostic)
         provider_code = re.search(r"\bprovider_code=([a-z_]+)", diagnostic)
@@ -8087,12 +8097,11 @@ def ip_change_page():
             "auto": bool(row["ip_change_auto_enabled"]),
             "changing": task in ip_change_service.RUNNING_STATES or task == "VERIFIED_PENDING_DNS",
             "blocked": china["china_blocked"],
-            "failed": bool(reason) or task in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE", "NEW_IP_BLOCKED"),
+            "failed": bool(reason) or task in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE")
+                      or (task == "NEW_IP_BLOCKED" and not old_block_resolved),
         }
         for key, matches in facets.items():
             counts[key] += matches
-        hold = holds.get(row["id"])
-        task_label = "Cần đối soát Auto" if hold and task == "RETRY_WAIT" else IP_CHANGE_TASK_LABELS.get(task, task)
         lock_until = ip_change_service._parse(row["ip_change_auto_locked_until"])
         wait_until = ip_change_service.request_wait_until(row)
         locked = bool(lock_until and now < lock_until)

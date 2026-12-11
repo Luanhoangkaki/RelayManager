@@ -9,6 +9,42 @@ import pytest
 from test_china_display import panel  # isolated panel fixture
 
 
+@pytest.mark.parametrize("task, result, family, hold, label, failed", [
+    ("NEW_IP_BLOCKED", "OK", "A", False, "Lượt đổi trước đã kết thúc", False),
+    ("NEW_IP_BLOCKED", "OK", "A", True, "Cần đối soát Auto", False),
+    ("NEW_IP_BLOCKED", "BLOCKED", "A", False, "IPv4 mới bị chặn", True),
+    ("NEW_IP_BLOCKED", "UNKNOWN", "A", False, "IPv4 mới bị chặn", True),
+    ("NEW_IP_BLOCKED", "OK", "AAAA", False, "IPv4 mới bị chặn", True),
+    ("NEEDS_VERIFICATION", "OK", "A", True, "Chờ xác minh IPv4", True),
+])
+def test_task_column_uses_current_ipv4_without_changing_task(panel, task, result, family, hold, label, failed):
+    now = panel.utcnow()
+    message = "Kiểm tra xác nhận IPv4 mới vẫn bị chặn." if task == "NEW_IP_BLOCKED" else "Chờ xác minh."
+    with closing(panel.db()) as conn, conn:
+        conn.execute("""UPDATE servers SET ip_change_status=?, ip_change_last_error=?, dns_family=?,
+                     china_outbound_status=?, china_outbound_last_check=?, ip_change_outbound_ip=current_ip,
+                     china_outbound_status_v6='OK', china_outbound_last_check_v6=?,
+                     ip_change_idempotency_key='test-attempt' WHERE id=1""", (task, message, family, result, now, now))
+        conn.execute("""INSERT INTO ip_change_history(server_id,mode,status,message,created_at)
+                        VALUES (1,'manual',?,?,?)""", (task, message, now))
+        if hold:
+            row = conn.execute("SELECT * FROM servers WHERE id=1").fetchone()
+            panel.ip_change_service._hold_auto(conn, row)
+
+    page = panel.app.test_client().get("/ip-change")
+    assert page.status_code == 200
+    cell = page.text.split('<td data-label="Tác vụ">', 1)[1].split('</td>', 1)[0]
+    assert f">{label}</span>" in cell
+    assert (message in cell) == failed
+    facets = page.text.split('data-facets="', 1)[1].split('"', 1)[0].split()
+    assert ("failed" in facets) == failed
+    assert f'data-kpi="failed">{int(failed)}</b>' in page.text
+    with closing(panel.db()) as conn:
+        assert tuple(conn.execute("SELECT ip_change_status, ip_change_last_error FROM servers WHERE id=1").fetchone()) == (task, message)
+        assert [tuple(r) for r in conn.execute("SELECT status, message FROM ip_change_history")] == [(task, message)]
+        assert bool(panel.ip_change_service.auto_hold(conn, 1)) == hold
+
+
 def test_management_page_filters_history_and_themes(panel):
     playwright = pytest.importorskip("playwright.sync_api")
     panel.app.static_folder = str(Path(__file__).resolve().parents[1] / "static")
