@@ -354,7 +354,7 @@
       {% if s.china_check_enabled and s.china_display_family!='-' %}
         <div class="china-state-line">
           <span>{{s.china_display_family}}</span>
-          <b class="{{'positive' if s.china_display_status=='OK' else ('negative' if s.china_display_status=='BLOCKED' else ('muted' if s.china_display_status in ['OFF','DISABLED'] else 'warning'))}}">
+          <b class="{{'positive' if s.china_display_status=='NORMAL' else ('negative' if s.china_blocked else ('muted' if s.china_display_status=='DISABLED' else 'warning'))}}">
             {{s.china_display_status}}
           </b>
         </div>

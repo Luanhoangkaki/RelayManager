@@ -121,19 +121,7 @@
             </th>
             <td data-label="IPv4" class="ip-api-address">{{s.ip or '—'}}</td>
             <td data-label="China Check">
-              {% if s.china_blocked %}
-                {% set china_label = 'BLOCKED' %}
-              {% elif not (s.china_effective_enabled or s.china_probe_active) or s.china_display_status in ('OFF', 'DISABLED') %}
-                {% set china_label = 'DISABLED' %}
-              {% elif s.china_display_status == 'BLOCKED' %}
-                {% set china_label = 'BLOCKED' %}
-              {% elif s.status == 'OFFLINE' %}
-                {% set china_label = 'OFFLINE' %}
-              {% elif s.online and s.china_display_status == 'OK' %}
-                {% set china_label = 'NORMAL' %}
-              {% else %}
-                {% set china_label = 'UNKNOWN' %}
-              {% endif %}
+              {% set china_label = 'UNKNOWN' if s.china_display_status in ('SUSPECT', 'RECOVERING', 'NO_PORT') else s.china_display_status %}
               <span data-china-status="{{china_label}}">{{china_label}}</span>
             </td>
             <td data-label="Provider">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}</td>
@@ -169,23 +157,6 @@
             </td>
             <td data-label="Tác vụ"><span class="ip-api-task {{'active' if s.task_active else ''}}">{{s.task_label}}</span>
               {% if s.warning %}<small class="ip-api-warning" data-kind="{{s.warning[0]}}" role="status">{{s.warning[1]}}</small>{% endif %}
-              {% if s.recovery_reference %}
-              <details>
-                <summary>Đối soát tác vụ</summary>
-                <form method="post" action="{{url_for('ip_change_recovery', server_id=s.id)}}">
-                  <input type="hidden" name="csrf_token" value="{{csrf}}">
-                  <input type="hidden" name="attempt" value="{{s.recovery_reference}}">
-                  <label>Xác nhận của provider
-                    <select name="provider_outcome" required>
-                      <option value="">Chọn kết quả đối soát</option>
-                      <option value="finished">Đã kết thúc, IP không đổi</option>
-                      <option value="not_accepted">Chưa tiếp nhận yêu cầu</option>
-                    </select>
-                  </label>
-                  <button class="ip-api-button small" type="submit">Xác nhận kết quả</button>
-                </form>
-              </details>
-              {% endif %}
             </td>
             <td data-label="Thao tác">
               <div class="ip-api-row-actions">

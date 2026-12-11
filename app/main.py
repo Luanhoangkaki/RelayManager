@@ -4528,7 +4528,8 @@ def dashboard():
     refresh_china_stale()
 
     conn=db(); cfg=load_settings()
-    servers_raw=conn.execute("SELECT * FROM servers ORDER BY id ASC LIMIT 1000").fetchall()
+    servers_raw=conn.execute(_CHINA_DISPLAY_SELECT + " ORDER BY id ASC LIMIT 1000").fetchall()
+    china_now = datetime.now(timezone.utc)
     pool_active_ids={int(r["server_id"]) for r in conn.execute("SELECT server_id FROM dns_pool_assignments WHERE state='ACTIVE'").fetchall()}
     recent=conn.execute("SELECT * FROM activity_logs ORDER BY id DESC LIMIT 5").fetchall()
     unread_notifications=conn.execute("SELECT COUNT(*) FROM notifications WHERE is_read=0").fetchone()[0]
@@ -4537,9 +4538,7 @@ def dashboard():
         ORDER BY p.enabled DESC,p.id DESC LIMIT 12""").fetchall()]
 
     def classify(row):
-        fam=str(row["dns_family"] or "NONE").upper() if "dns_family" in row.keys() else "NONE"
-        gate=china_dns_gate_family(row,"ipv6" if fam=="AAAA" else "ipv4",cfg) if fam in ("A","AAAA") else "ALLOW"
-        if gate=="BLOCKED": return "BLOCKED"
+        if _vps_china_display(row, cfg, china_now)["china_blocked"]: return "BLOCKED"
         if str(row["status"] or "").upper()!="ONLINE": return "OFFLINE"
         used=_bytes_to_gib(row["traffic_month_bytes"] or 0)
         limit,_limit_source=_server_effective_pool_limit_gb(conn,row,group_limits)
@@ -4736,38 +4735,90 @@ def create_server_record(name, group_name="Default", ssh_host="", ssh_user="root
     return new_id
 
 
-def _vps_china_display(row, cfg):
-    item = {
-        "china_blocked": china_dns_blocked(row, cfg),
-        "china_effective_enabled": bool(row["china_check_enabled"]) and bool(cfg.get("china_target_pool_enabled")),
-    }
-    # Compact China UI follows the DNS family of this group.
-    families=china_check_families_for_server(row,cfg)
-    item["china_check_families"]=families
-    if families==("ipv6",):
-        item["china_display_family"]="V6"
-        item["china_display_status"]=str(row["china_status_v6"] or "UNKNOWN").upper()
-    elif families==("ipv4",):
-        item["china_display_family"]="V4"
-        item["china_display_status"]=str(row["china_status"] or "UNKNOWN").upper()
-    elif "ipv4" in families and "ipv6" in families:
-        item["china_display_family"]="V4+V6"
-        s4=str(row["china_status"] or "UNKNOWN").upper()
-        s6=str(row["china_status_v6"] or "UNKNOWN").upper()
-        if "BLOCKED" in (s4,s6):
-            item["china_display_status"]="BLOCKED"
-        elif s4=="OK" and s6=="OK":
-            item["china_display_status"]="OK"
-        elif "SUSPECT" in (s4,s6):
-            item["china_display_status"]="SUSPECT"
-        elif "RECOVERING" in (s4,s6):
-            item["china_display_status"]="RECOVERING"
-        else:
-            item["china_display_status"]="UNKNOWN"
+# Read the address-bound measurements and their published states in one SQLite
+# snapshot. Each settings lookup uses its primary key.
+_CHINA_DISPLAY_SELECT = "SELECT servers.*, " + ", ".join(
+    f"(SELECT value FROM settings WHERE key='{prefix}' || servers.id || ':{family}{suffix}') AS {alias}_{family}"
+    for family in ("A", "AAAA") for prefix, suffix, alias in (
+        ("china_ip_v102:", "", "epoch"),
+        ("china_check_v102:", ":probe", "probe"),
+        ("china_check_v102:", ":outbound", "outbound"),
+    )
+) + " FROM servers"
+
+
+def _china_display_sample(row, family, source, cfg, now):
+    v4 = family == "A"
+    ip = _autolock_norm_ip(row["current_ip" if v4 else "current_ipv6"], family)
+    prefix = "china" if source == "probe" else "china_outbound"
+    received = ip_change_service._parse(row[prefix + "_last_check" + ("" if v4 else "_v6")])
+    window = timedelta(seconds=_china_report_window(source, cfg))
+    if not ip or not received or not timedelta(0) <= now - received <= window:
+        return "UNKNOWN"
+    epoch = row[f"epoch_{family}"]
+    since = ip_change_service._parse(epoch)
+    if epoch is not None and (since is None or received < since):
+        return "UNKNOWN"
+    state = _china_publication_state(row, family, source)
+    raw = row[f"{source}_{family}"]
+    if raw is not None:
+        try:
+            evidence = json.loads(raw)
+        except (TypeError, ValueError):
+            return "UNKNOWN"
+        if not isinstance(evidence, dict) or evidence.get("ip") != ip:
+            return "UNKNOWN"
+        observed = ip_change_service._parse(evidence.get("at"))
+        if not observed or observed > received or (since and observed < since):
+            return "UNKNOWN"
+        if received - observed <= window:
+            return state if now - observed <= window and evidence.get("state") == state else "UNKNOWN"
+
+    # The stock outbound Agent reports only the destination. The IPv4 marker
+    # is stamped at receipt. After any rotation it cannot prove the source IP,
+    # even when the delayed POST arrives outside Auto IP's quarantine.
+    if row["previous_ip" if v4 else "previous_ipv6"]:
+        return "UNKNOWN"
+    if v4:
+        marker = row["ip_change_probe_ip" if source == "probe" else "ip_change_outbound_ip"]
+        if marker != ip:
+            return "UNKNOWN"
+    elif source != "outbound":
+        return "UNKNOWN"
+    return state
+
+
+def _vps_china_display(row, cfg, now, *, ipv4_only=False):
+    families = china_check_families_for_server(row, cfg)
+    if ipv4_only:
+        families = tuple(f for f in families if f == "ipv4")
+    sources = []
+    if china_check_active(row, cfg):
+        sources.append("probe")
+    if china_outbound_active(row, cfg):
+        sources.append("outbound")
+
+    family_states = []
+    for family in families:
+        states = {_china_display_sample(row, _china_family(family), source, cfg, now) for source in sources}
+        family_states.append(next((s for s in ("BLOCKED", "OK", "SUSPECT", "RECOVERING", "NO_PORT")
+                                   if s in states), "UNKNOWN"))
+    if not sources or not families:
+        status = "DISABLED"
+    elif "BLOCKED" in family_states:
+        status = "BLOCKED"
+    elif row["status"] == "OFFLINE":
+        status = "OFFLINE"
+    elif row["status"] == "ONLINE" and all(s == "OK" for s in family_states):
+        status = "NORMAL"
     else:
-        item["china_display_family"]="-"
-        item["china_display_status"]="OFF"
-    return item
+        status = next((s for s in ("SUSPECT", "RECOVERING", "NO_PORT") if s in family_states), "UNKNOWN")
+    return {
+        "china_blocked": status == "BLOCKED",
+        "china_effective_enabled": bool(sources),
+        "china_display_family": "+".join("V4" if f == "ipv4" else "V6" for f in families) or "-",
+        "china_display_status": status,
+    }
 
 
 @app.route("/servers", methods=["GET", "POST"])
@@ -4797,7 +4848,8 @@ def servers_page():
         return redirect(url_for("servers_page"))
 
     conn = db()
-    rows = conn.execute("SELECT * FROM servers ORDER BY id DESC").fetchall()
+    rows = conn.execute(_CHINA_DISPLAY_SELECT + " ORDER BY id DESC").fetchall()
+    china_now = datetime.now(timezone.utc)
     groups = conn.execute("SELECT * FROM vps_groups ORDER BY name").fetchall()
     group_pool_policy={str(g["name"]): {"family":str(g["pool_dns_family"] or "NONE").upper(), "managed":bool(int(g["pool_dns_family_managed"] or 0))} for g in groups}
     group_limits=load_group_limits(conn)
@@ -4858,9 +4910,7 @@ def servers_page():
         item["group_pool_family_managed"]=_gpp["managed"]
         item["dns_state"] = str(row["dns_status"] or "UNKNOWN").upper()
         item["dns_state_v6"] = str(row["dns_status_v6"] or "UNKNOWN").upper() if "dns_status_v6" in row.keys() else "UNKNOWN"
-        item.update(_vps_china_display(row, cfg))
-        item["china_gate"] = china_dns_gate(row, cfg)
-        item["china_outbound_status"] = str(row["china_outbound_status"] or "UNKNOWN").upper()
+        item.update(_vps_china_display(row, cfg, china_now))
 
         # Reuse the heartbeat snapshot already stored on the server row.  The
         # VPS page must not start a second polling path or display stale values.
@@ -7992,7 +8042,8 @@ def ip_change_page():
     cfg = load_settings()
     probe = ip_change_mainland_probe()
     with closing(db()) as conn:
-        rows = conn.execute("SELECT * FROM servers ORDER BY name COLLATE NOCASE, id").fetchall()
+        rows = conn.execute(_CHINA_DISPLAY_SELECT + " ORDER BY name COLLATE NOCASE, id").fetchall()
+        china_now = datetime.now(timezone.utc)
         daily, recent = ip_change_service.auto_usage(conn, now)
         holds = ip_change_service.auto_holds(conn)
         recheck = set()
@@ -8033,7 +8084,7 @@ def ip_change_page():
         ipv4 = row["current_ip"] if ip_change_service._is_ipv4(row["current_ip"]) else ""
         servers.append(dict(
             id=row["id"], name=row["name"] or f"VPS #{row['id']}", online=row["status"] == "ONLINE",
-            status=row["status"], ip=ipv4, china_probe_active=china_check_active(row, cfg), **_vps_china_display(row, cfg),
+            status=row["status"], ip=ipv4, **_vps_china_display(row, cfg, china_now, ipv4_only=True),
             local=(row["local_code"] or "").strip().upper(),
             actual=(row["actual_location_code"] or "").strip().upper(),
             provider=_ip_change_provider(row["ip_change_provider"]),
