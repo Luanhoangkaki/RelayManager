@@ -120,7 +120,12 @@
               </div>
             </th>
             <td data-label="IPv4" class="ip-api-address">{{s.ip or '—'}}</td>
-            <td data-label="China Check"><span class="ip-api-pill" data-china-status="{{s.china_status}}">{{s.china_status}}</span></td>
+            <td data-label="China Check" data-blocked="{{'1' if s.china_blocked else '0'}}">
+              {% if s.china_blocked %}<span class="ip-api-pill" data-china-status="BLOCKED">Bị chặn</span>{% endif %}
+              {% if s.china_check_enabled and s.china_display_family != '-' %}
+              <span class="ip-api-pill" data-china-status="{{s.china_display_status}}">{{s.china_display_family}} · {{s.china_display_status}}</span>
+              {% else %}<span class="ip-api-pill">China {{'ON' if s.china_effective_enabled else 'OFF'}}</span>{% endif %}
+            </td>
             <td data-label="Provider">{% if s.provider %}<span class="ip-api-provider">{{s.provider}}</span>{% else %}—{% endif %}</td>
             <td data-label="Token">{% if s.token_saved %}<span class="ip-api-masked" aria-label="Token đã lưu" title="Token đã lưu">********</span>{% else %}—{% endif %}</td>
             <td data-label="Trạng thái API"><span class="ip-api-pill" data-state="{{s.api_state}}">{{api_labels[s.api_state]}}</span></td>
