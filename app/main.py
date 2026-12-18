@@ -18,6 +18,7 @@ import subprocess
 import shlex
 
 from contextlib import closing
+from pathlib import Path
 
 try:
     from app import ip_change_service
@@ -3108,6 +3109,38 @@ def _pool_discard_uncommitted_records(conn,cf_cfg,zid,pool,local_code,candidate,
                 f"Candidate đổi trạng thái sau ADD ({reason}); rollback chưa chắc chắn: {e}")
 
 
+def _pool_delete_unattached_record(cf_cfg,zid,pool,r):
+    if not dns_delete_allowed():
+        raise RuntimeError("DNS Freeze đang bật; không xóa unattached record.")
+    state,rec=cloudflare_get_record_state(cf_cfg,zid,r["record_id"])
+    if state=="ERROR":
+        raise RuntimeError("Không xác minh được unattached record.")
+    if state=="FOUND":
+        rec_name=str(rec.get("name") or "").strip().lower().rstrip(".") if isinstance(rec,dict) else ""
+        rec_type=str(rec.get("type") or "").upper() if isinstance(rec,dict) else ""
+        rec_content=str(rec.get("content") or "").strip() if isinstance(rec,dict) else ""
+        expected_name=str(pool["name"] or "").strip().lower().rstrip(".")
+        expected_type=str(r["family"] or "").upper()
+        expected_content=str(r["expected_content"] or "").strip()
+        reason=str(r["reason"] or "")
+        # Ambiguous multi-record POST recovery cannot prove which of the
+        # concurrently-created exact records belongs to Relay Manager.
+        # Preserve every candidate ID until an operator removes the extra
+        # record(s) in Cloudflare; NOT_FOUND then releases the reservation.
+        if reason.startswith("UNPROVEN_AMBIGUOUS_POST_MULTI"):
+            raise RuntimeError("Ambiguous POST có nhiều record mới; ownership chưa chứng minh, không tự DELETE. Hãy kiểm tra Cloudflare thủ công.")
+        if rec_name!=expected_name or rec_type!=expected_type:
+            raise RuntimeError("Unattached record ID đã đổi hostname/type ngoài Relay Manager; giữ ownership, không DELETE mù.")
+        if not expected_content:
+            raise RuntimeError("Unattached record thiếu expected_content; không đủ bằng chứng ownership để DELETE tự động.")
+        if rec_content!=expected_content:
+            raise RuntimeError("Unattached record ID đã đổi content ngoài Relay Manager; giữ ownership, không DELETE mù.")
+        cloudflare_delete_record(cf_cfg,zid,r["record_id"])
+        state2,_=cloudflare_get_record_state(cf_cfg,zid,r["record_id"])
+        if state2=="ERROR": raise RuntimeError("Không xác minh được sau DELETE unattached record.")
+        if state2=="FOUND": raise RuntimeError("Unattached record vẫn còn sau DELETE.")
+
+
 def _pool_reconcile_unattached_records(conn,cf_cfg,zid,pool):
     """Safely remove registry-owned unattached records; return blocked Local set."""
     blocked=set()
@@ -3115,35 +3148,7 @@ def _pool_reconcile_unattached_records(conn,cf_cfg,zid,pool):
     for r in rows:
         lc=str(r["local_code"] or "").strip()
         try:
-            if not dns_delete_allowed():
-                raise RuntimeError("DNS Freeze đang bật; không xóa unattached record.")
-            state,rec=cloudflare_get_record_state(cf_cfg,zid,r["record_id"])
-            if state=="ERROR":
-                raise RuntimeError("Không xác minh được unattached record.")
-            if state=="FOUND":
-                rec_name=str(rec.get("name") or "").strip().lower().rstrip(".") if isinstance(rec,dict) else ""
-                rec_type=str(rec.get("type") or "").upper() if isinstance(rec,dict) else ""
-                rec_content=str(rec.get("content") or "").strip() if isinstance(rec,dict) else ""
-                expected_name=str(pool["name"] or "").strip().lower().rstrip(".")
-                expected_type=str(r["family"] or "").upper()
-                expected_content=str(r["expected_content"] or "").strip()
-                reason=str(r["reason"] or "")
-                # Ambiguous multi-record POST recovery cannot prove which of the
-                # concurrently-created exact records belongs to Relay Manager.
-                # Preserve every candidate ID until an operator removes the extra
-                # record(s) in Cloudflare; NOT_FOUND then releases the reservation.
-                if reason.startswith("UNPROVEN_AMBIGUOUS_POST_MULTI"):
-                    raise RuntimeError("Ambiguous POST có nhiều record mới; ownership chưa chứng minh, không tự DELETE. Hãy kiểm tra Cloudflare thủ công.")
-                if rec_name!=expected_name or rec_type!=expected_type:
-                    raise RuntimeError("Unattached record ID đã đổi hostname/type ngoài Relay Manager; giữ ownership, không DELETE mù.")
-                if not expected_content:
-                    raise RuntimeError("Unattached record thiếu expected_content; không đủ bằng chứng ownership để DELETE tự động.")
-                if rec_content!=expected_content:
-                    raise RuntimeError("Unattached record ID đã đổi content ngoài Relay Manager; giữ ownership, không DELETE mù.")
-                cloudflare_delete_record(cf_cfg,zid,r["record_id"])
-                state2,_=cloudflare_get_record_state(cf_cfg,zid,r["record_id"])
-                if state2=="ERROR": raise RuntimeError("Không xác minh được sau DELETE unattached record.")
-                if state2=="FOUND": raise RuntimeError("Unattached record vẫn còn sau DELETE.")
+            _pool_delete_unattached_record(cf_cfg,zid,pool,r)
             conn.execute("DELETE FROM dns_pool_orphan_records WHERE id=?",(r["id"],)); conn.commit()
             log_activity("DNS_POOL_UNATTACHED_CLEANED",f"{pool['name']} / {lc}: đã dọn record ownership dự phòng {r['record_id']}.","INFO",r["server_id"])
         except Exception as e:
@@ -6737,6 +6742,17 @@ def _pool_assignments_with_record_ids(conn, pool_id):
     ]
 
 
+def _check_pool_delete_lease(conn, pool_id, token):
+    state = conn.execute(
+        """SELECT p.control_enabled,p.rotation_enabled,l.token FROM dns_pools p
+           LEFT JOIN dns_pool_cycle_leases l ON l.pool_id=p.id WHERE p.id=?""", (pool_id,)
+    ).fetchone()
+    if not state or state["token"] != token:
+        raise RuntimeError("Đã mất khóa xóa Pool; dừng thao tác.")
+    if state["control_enabled"] or state["rotation_enabled"]:
+        raise RuntimeError("Controller hoặc Rotation đã bật lại; dừng xóa Pool.")
+
+
 @app.post("/dns-pools/<int:pool_id>/delete")
 @login_required
 def dns_pool_delete(pool_id):
@@ -6759,21 +6775,33 @@ def dns_pool_delete(pool_id):
             flash("Hãy tắt Controller trước khi xóa Pool.")
             return redirect(url_for("dns_pools_page", pool=pool_id))
 
-        if _active_pool_cycle_lease(conn, pool_id=pool_id):
-            flash("Controller vẫn đang kết thúc chu kỳ; hãy thử lại.")
+        if int(pool["rotation_enabled"] or 0):
+            flash("Hãy tắt Rotation trước khi xóa Pool.")
             return redirect(url_for("dns_pools_page", pool=pool_id))
 
-        # Reject duplicate deletion requests, including same-process requests.
+        if not dns_delete_allowed():
+            flash("DNS Freeze đang bật; không thể xóa Pool.")
+            return redirect(url_for("dns_pools_page", pool=pool_id))
+
+        # An older worker may have published a lease without Linux start ticks.
+        # Refuse takeover while its PID could still be executing a DNS request.
         existing_lease = conn.execute(
-            "SELECT token FROM dns_pool_cycle_leases WHERE pool_id=?",
+            "SELECT owner_pid,owner_start_ticks FROM dns_pool_cycle_leases WHERE pool_id=?",
             (pool_id,)
         ).fetchone()
         if existing_lease:
-            conn.rollback()
-            flash("Pool đang có thao tác DNS khác; không thể xóa đồng thời.")
-            return redirect(url_for("dns_pools_page", pool=pool_id))
+            pid = existing_lease["owner_pid"]
+            if _pid_alive(pid):
+                current = _proc_start_ticks(pid)
+                stored = existing_lease["owner_start_ticks"]
+                if not current or not stored or stored == current:
+                    flash("Pool đang có tác vụ DNS giữ khóa; hãy chờ tác vụ kết thúc rồi thử lại.")
+                    return redirect(url_for("dns_pools_page", pool=pool_id))
+            conn.execute("DELETE FROM dns_pool_cycle_leases WHERE pool_id=?", (pool_id,))
 
-        # Publish an exclusive Pool lease before any Cloudflare call.
+        start_ticks = _proc_start_ticks(os.getpid())
+        if not start_ticks:
+            raise RuntimeError("Không xác minh được tiến trình giữ khóa xóa Pool.")
         delete_token = secrets.token_hex(12)
         now = utcnow()
         conn.execute(
@@ -6782,56 +6810,51 @@ def dns_pool_delete(pool_id):
                 token,started_at,updated_at)
                VALUES(?,?,?,?,?,?,?)""",
             (pool_id, str(pool["source_group"] or "Default"),
-             os.getpid(), _proc_start_ticks(os.getpid()),
+             os.getpid(), start_ticks,
              delete_token, now, now)
+        )
+        # Fence pending handoffs durably, including on partial failure or restart.
+        # Keep the original VPS links, trigger and any diagnostic for history.
+        conn.execute(
+            """UPDATE dns_pool_handoffs SET phase='CANCELLED',updated_at=?,
+                   error=COALESCE(NULLIF(error,'') || char(10),'') || ?
+               WHERE pool_id=? AND phase IN ('ADDING','CONFIRMED','REMOVING','ERROR')""",
+            (now, "Admin hủy handoff để xóa DNS Pool.", pool_id)
         )
         conn.commit()
 
-        if not dns_delete_allowed():
-            flash("DNS Freeze đang bật; không thể xóa Pool.")
-            return redirect(url_for("dns_pools_page", pool=pool_id))
-
-        pending = conn.execute(
-            """SELECT 1 FROM dns_pool_handoffs
-               WHERE pool_id=?
-               AND phase IN ('ADDING','CONFIRMED','REMOVING','ERROR')
-               LIMIT 1""", (pool_id,)
-        ).fetchone()
-
-        if pending:
-            flash("Pool còn handoff chưa hoàn tất; không thể xóa an toàn.")
-            return redirect(url_for("dns_pools_page", pool=pool_id))
-
-        orphan = conn.execute(
-            "SELECT 1 FROM dns_pool_orphan_records WHERE pool_id=? LIMIT 1",
-            (pool_id,)
-        ).fetchone()
-
-        if orphan:
-            flash("Pool còn DNS orphan chưa xử lý; không thể xóa an toàn.")
-            return redirect(url_for("dns_pools_page", pool=pool_id))
-
+        orphans = conn.execute(
+            "SELECT * FROM dns_pool_orphan_records WHERE pool_id=? ORDER BY id", (pool_id,)
+        ).fetchall()
         assignments = _pool_assignments_with_record_ids(conn, pool_id)
-        if assignments:
+        if assignments or orphans:
             cf_cfg, zid = _pool_cf_runtime(conn, pool)
+            lock = _autolock_read_lock(conn, pool_id)
+            if lock and lock["zone_id"] and lock["zone_id"] != zid:
+                raise RuntimeError("Cloudflare Zone không khớp với Zone đã khóa của Pool.")
+            for record in orphans:
+                _check_pool_delete_lease(conn, pool_id, delete_token)
+                if record["family"] not in ("A", "AAAA") or not str(record["record_id"] or "").strip():
+                    raise RuntimeError(f"Bản ghi dự phòng #{record['id']} thiếu ID hoặc sai loại A/AAAA.")
+                try:
+                    _pool_delete_unattached_record(cf_cfg, zid, pool, record)
+                except Exception as e:
+                    raise RuntimeError(f"Bản ghi dự phòng {record['record_id']}: {e}") from e
             for assignment in assignments:
-                _pool_delete_assignment_records(conn, cf_cfg, zid, assignment)
+                _check_pool_delete_lease(conn, pool_id, delete_token)
+                try:
+                    _pool_delete_assignment_records(conn, cf_cfg, zid, assignment)
+                except Exception as e:
+                    raise RuntimeError(f"VPS #{assignment['server_id']}: {e}") from e
 
         # Final structural check and deletion.
         conn.execute("BEGIN IMMEDIATE")
-        latest = conn.execute(
-            "SELECT * FROM dns_pools WHERE id=?", (pool_id,)
-        ).fetchone()
-
-        if not latest or int(latest["control_enabled"] or 0):
-            raise RuntimeError("Trạng thái Pool đã thay đổi; dừng xóa.")
-
-        lease = conn.execute(
-            "SELECT token FROM dns_pool_cycle_leases WHERE pool_id=?",
-            (pool_id,)
-        ).fetchone()
-        if not lease or lease["token"] != delete_token:
-            raise RuntimeError("Đã mất khóa xóa Pool; dừng thao tác.")
+        _check_pool_delete_lease(conn, pool_id, delete_token)
+        # Retain orphan reservations until every remote deletion is confirmed.
+        conn.executemany(
+            "DELETE FROM dns_pool_orphan_records WHERE pool_id=? AND id=? AND record_id=?",
+            [(pool_id, r["id"], r["record_id"]) for r in orphans]
+        )
 
         remaining = _pool_assignments_with_record_ids(conn, pool_id)
         orphan = conn.execute(
@@ -6876,17 +6899,11 @@ def dns_pool_delete(pool_id):
     except Exception as e:
         conn.rollback()
         flash(f"Không thể xóa DNS Pool an toàn: {e}")
+        return redirect(url_for("dns_pools_page", pool=pool_id))
     finally:
         if delete_token:
-            try:
-                conn.rollback()
-                conn.execute(
-                    "DELETE FROM dns_pool_cycle_leases WHERE pool_id=? AND token=?",
-                    (pool_id, delete_token)
-                )
-                conn.commit()
-            except Exception:
-                conn.rollback()
+            conn.rollback()
+            _pool_cycle_lease_end(conn, pool_id, delete_token)
         conn.close()
 
     return redirect(url_for("dns_pools_page"))
