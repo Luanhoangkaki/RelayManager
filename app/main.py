@@ -6726,6 +6726,17 @@ def dns_pool_family(pool_id):
     flash(f"Đã chuyển DNS Pool {pool['name']} sang {family}.")
     return redirect(url_for("dns_pools_page",pool=pool_id))
 
+def _pool_assignments_with_record_ids(conn, pool_id):
+    rows = conn.execute(
+        "SELECT * FROM dns_pool_assignments WHERE pool_id=? ORDER BY id", (pool_id,)
+    )
+    # Match the shared A/AAAA cleanup helper's handling of blank IDs.
+    return [
+        row for row in rows
+        if any(str(row[col] or "").strip() for col in ("record_id_a", "record_id_aaaa"))
+    ]
+
+
 @app.post("/dns-pools/<int:pool_id>/delete")
 @login_required
 def dns_pool_delete(pool_id):
@@ -6800,38 +6811,11 @@ def dns_pool_delete(pool_id):
             flash("Pool còn DNS orphan chưa xử lý; không thể xóa an toàn.")
             return redirect(url_for("dns_pools_page", pool=pool_id))
 
-        assignments = conn.execute(
-            "SELECT * FROM dns_pool_assignments WHERE pool_id=? ORDER BY id",
-            (pool_id,)
-        ).fetchall()
-
-        cf_cfg, zid = (None, None)
-        if any(a["record_id_a"] or a["record_id_aaaa"] for a in assignments):
+        assignments = _pool_assignments_with_record_ids(conn, pool_id)
+        if assignments:
             cf_cfg, zid = _pool_cf_runtime(conn, pool)
-
-        for assignment in assignments:
-            # This helper verifies hostname, type, content and CF deletion.
-            _pool_delete_assignment_records(conn, cf_cfg, zid, assignment)
-
-            fresh = conn.execute(
-                """SELECT record_id_a,record_id_aaaa
-                   FROM dns_pool_assignments WHERE id=? AND pool_id=?""",
-                (assignment["id"], pool_id)
-            ).fetchone()
-
-            if not fresh or fresh["record_id_a"] is not None or fresh["record_id_aaaa"] is not None:
-                raise RuntimeError(
-                    "DNS assignment chưa xác nhận tháo hoàn toàn."
-                )
-
-            conn.execute(
-                """DELETE FROM dns_pool_assignments
-                   WHERE id=? AND pool_id=?
-                   AND record_id_a IS NULL
-                   AND record_id_aaaa IS NULL""",
-                (assignment["id"], pool_id)
-            )
-            conn.commit()
+            for assignment in assignments:
+                _pool_delete_assignment_records(conn, cf_cfg, zid, assignment)
 
         # Final structural check and deletion.
         conn.execute("BEGIN IMMEDIATE")
@@ -6849,10 +6833,7 @@ def dns_pool_delete(pool_id):
         if not lease or lease["token"] != delete_token:
             raise RuntimeError("Đã mất khóa xóa Pool; dừng thao tác.")
 
-        remaining = conn.execute(
-            "SELECT 1 FROM dns_pool_assignments WHERE pool_id=? LIMIT 1",
-            (pool_id,)
-        ).fetchone()
+        remaining = _pool_assignments_with_record_ids(conn, pool_id)
         orphan = conn.execute(
             "SELECT 1 FROM dns_pool_orphan_records WHERE pool_id=? LIMIT 1",
             (pool_id,)
@@ -6867,6 +6848,9 @@ def dns_pool_delete(pool_id):
         if remaining or orphan or pending:
             raise RuntimeError("Pool vẫn còn ownership hoặc handoff.")
 
+        conn.execute(
+            "DELETE FROM dns_pool_assignments WHERE pool_id=?", (pool_id,)
+        )
         conn.execute(
             "DELETE FROM dns_pool_locals WHERE pool_id=?", (pool_id,)
         )
