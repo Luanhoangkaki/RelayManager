@@ -43,6 +43,7 @@ AUTO_HOLD_PREFIX = "ip_change_auto_hold_v105:"
 AUTO_HOLD_MIGRATION = "ip_change_auto_holds_v105"
 LEGACY_REVIEW_PREFIX = "ip_change_lala_legacy_review_v119:"
 ACCOUNT_RETRY_AFTER = "ip_change_lala_retry_after_v119"
+RECOVERY_PROBE_LOCK = "ip_change_lala_recovery_probe_v121"
 POST_STARTED_SUFFIX = ":post"
 UNSENT_PREFIX = "Chưa gửi được yêu cầu tới provider (không kết nối được)."
 
@@ -610,16 +611,29 @@ def _account_retry_pending(conn):
     return deadline is not None and datetime.now(timezone.utc) < deadline
 
 
-def _provider_busy(conn, *, except_id=None):
-    if conn.execute("SELECT 1 FROM settings WHERE key GLOB ? LIMIT 1",
-                    (LEGACY_REVIEW_PREFIX + "*",)).fetchone():
+def _provider_busy(conn, *, except_id=None, recovery_probe=False):
+    probe_lock = conn.execute("SELECT value FROM settings WHERE key=?", (RECOVERY_PROBE_LOCK,)).fetchone()
+    if probe_lock and not (recovery_probe and probe_lock[0] == str(except_id)):
+        return True
+    if not recovery_probe and conn.execute("SELECT 1 FROM settings WHERE key GLOB ? LIMIT 1",
+                                           (LEGACY_REVIEW_PREFIX + "*",)).fetchone():
         return True
     if _account_retry_pending(conn):
         return True
     marks = ",".join("?" for _ in PROVIDER_STATES)
+    if not recovery_probe:
+        return conn.execute(f"""SELECT 1 FROM servers
+            WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?) AND ip_change_status IN ({marks})
+              AND id IS NOT ? LIMIT 1""", (*PROVIDERS, *PROVIDER_STATES, except_id)).fetchone() is not None
+    # A recovery probe may pass old review rows that have no Job ID. It may not
+    # pass an actual provider call, retry state, or any Job-bearing task.
     return conn.execute(f"""SELECT 1 FROM servers
-        WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?) AND ip_change_status IN ({marks})
-          AND id IS NOT ? LIMIT 1""", (*PROVIDERS, *PROVIDER_STATES, except_id)).fetchone() is not None
+        WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?)
+          AND id IS NOT ?
+          AND (ip_change_status IN ('PENDING','SUBMITTING','SUBMITTED','POLLING','REBOOTING','POST_RETRY_WAIT')
+               OR (ip_change_status IN ('PROVIDER_REVIEW','ACCOUNT_BUSY')
+                   AND ip_change_provider_job_id IS NOT NULL))
+        LIMIT 1""", (*PROVIDERS, except_id)).fetchone() is not None
 
 
 def _recovery_approval_for_claim(conn, row, now):
@@ -690,7 +704,12 @@ def start_recovery_probe(main, server_id, reference):
             return False, "Tác vụ đã thay đổi hoặc không còn đủ điều kiện thử đối soát."
         now = datetime.now(timezone.utc)
         wait_until = request_wait_until(row)
-        if wait_until and now < wait_until:
+        # A 409 Retry-After is an account-level barrier stored on settings. Once
+        # it has elapsed, the explicit admin probe may proceed; never retry on
+        # the 409 response itself.
+        account_retry = conn.execute("SELECT value FROM settings WHERE key=?", (ACCOUNT_RETRY_AFTER,)).fetchone()
+        if (wait_until and now < wait_until) or (account_retry and _parse(account_retry[0])
+                                                  and now < _parse(account_retry[0])):
             return False, "Tác vụ vẫn đang trong cooldown hoặc Retry-After của provider."
         token = _token(main, row, now)
         if not token:
@@ -699,27 +718,37 @@ def start_recovery_probe(main, server_id, reference):
             return False, DUPLICATE_TOKEN_MESSAGE
         if row["current_ip"] != row["ip_change_blocked_ip"]:
             return False, "IPv4 hiện tại đã thay đổi; không gửi thử đối soát."
-        if _provider_busy(conn, except_id=server_id):
-            return False, "Tài khoản lala.gg còn tác vụ khác hoặc đang trong Retry-After."
+        if _provider_busy(conn, except_id=server_id, recovery_probe=True):
+            return False, "Tài khoản lala.gg còn tác vụ đang chạy hoặc đang trong Retry-After."
+        conn.execute("INSERT INTO settings(key,value) VALUES(?,?)",
+                     (RECOVERY_PROBE_LOCK, str(server_id)))
         conn.execute("DELETE FROM settings WHERE key GLOB ?",
                      (LEGACY_REVIEW_PREFIX + f"{server_id}:*",))
         _release_key(conn, row)
         _queue(conn, row, "manual", now,
                "Admin xác nhận thử một lượt mới để đối soát tác vụ thiếu Job ID.")
-    item = _claim(main, server_id)
-    if not item:
-        return False, "Không thể giữ lượt thử đối soát; không gửi POST."
-    _submit(main, *item)
-    return True, "Đã gửi đúng một lượt thử đối soát; kết quả không chắc chắn vẫn giữ khóa."
+    try:
+        item = _claim(main, server_id, recovery_probe=True)
+        if not item:
+            return False, "Không thể giữ lượt thử đối soát; không gửi POST."
+        _submit(main, *item)
+        return True, "Đã gửi đúng một lượt thử đối soát; kết quả không chắc chắn vẫn giữ khóa."
+    finally:
+        with closing(main.db()) as conn, conn:
+            conn.execute("DELETE FROM settings WHERE key=? AND value=?",
+                         (RECOVERY_PROBE_LOCK, str(server_id)))
 
 
-def _claim(main, server_id):
+def _claim(main, server_id, recovery_probe=False):
     with closing(main.db()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
-        if row is None or row["ip_change_status"] != "PENDING" or _provider_busy(conn):
+        if row is None or row["ip_change_status"] != "PENDING" or _provider_busy(
+                conn, recovery_probe=recovery_probe, except_id=server_id if recovery_probe else None):
             return None
         now = datetime.now(timezone.utc)
+        if recovery_probe and row["ip_change_mode"] != "manual":
+            return None
         if not row["ip_change_idempotency_key"]:
             _transition(conn, row, "PROVIDER_REVIEW", "Lượt cũ thiếu Idempotency-Key. Cần đối soát.", now, error=True)
             return None
@@ -732,6 +761,10 @@ def _claim(main, server_id):
             if mode is None or mode != row["ip_change_mode"]:
                 _transition(conn, row, "CANCELLED", "Điều kiện tự động đổi IPv4 chưa đạt.", now)
                 return None
+        elif recovery_probe:
+            # The probe was already eligibility-checked against the review row;
+            # normal manual rules must not silently cancel an explicit action.
+            pass
         elif request_problem(candidate, now, manual=True):
             _transition(conn, row, "CANCELLED", "Điều kiện đổi IPv4 thủ công chưa đạt.", now)
             return None

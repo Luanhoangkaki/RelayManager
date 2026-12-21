@@ -137,12 +137,16 @@ def test_admin_recovery_probe_accepts_only_target_job_and_keeps_other_vps_locked
     assert s.run() == "ACCOUNT_BUSY"
     s.update("ip_change_retry_after=NULL,ip_change_last_request_at=?",
              (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
-    # A separate unresolved provider task blocks this VPS's explicit probe.
+    with closing(s.panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?",
+                     ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+    # A Job-bearing provider task elsewhere must still block the probe.
     with closing(s.panel.db()) as conn, conn:
         other_id, _, other_token = seed_server(s.panel, name="other")
         conn.execute("UPDATE servers SET ip_change_provider='lala.gg',ip_change_token_enc=?,"
-                     "ip_change_status='ACCOUNT_BUSY',ip_change_mode='auto_dns',"
-                     "ip_change_idempotency_key='other-key',ip_change_last_request_at=? WHERE id=?",
+                     "ip_change_status='POLLING',ip_change_mode='auto_dns',"
+                     "ip_change_provider_job_id='live-job',ip_change_idempotency_key='other-key',"
+                     "ip_change_last_request_at=? WHERE id=?",
                      (s.panel.encrypt_text(other_token), s.panel.utcnow(), other_id))
     with closing(s.panel.db()) as conn:
         reference = service.recovery_probe_reference(s.panel, s.row())
@@ -160,6 +164,9 @@ def test_admin_recovery_probe_missing_job_and_timeout_keep_lock(scenario):
     s.update("ip_change_status='PROVIDER_REVIEW',ip_change_last_error='Outcome unclear',"
              "ip_change_retry_after=NULL,ip_change_last_request_at=?",
              (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    with closing(s.panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?",
+                     ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
     s.responses.append(mock_response(body={"ok": True}))  # No Job ID.
     assert s.probe_recovery()[0]
     assert s.row()["ip_change_status"] == "PROVIDER_REVIEW"
@@ -174,11 +181,60 @@ def test_admin_recovery_probe_valid_job_tracks_only_that_attempt(scenario):
     assert s.run() == "ACCOUNT_BUSY"
     s.update("ip_change_retry_after=NULL,ip_change_last_request_at=?",
              (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    with closing(s.panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?",
+                     ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
     s.responses.append(mock_response(body={"ok": True, "job": {"id": "new-job", "status": "queued"}}))
     assert s.probe_recovery()[0]
     assert s.row()["ip_change_status"] == "POLLING"
     assert s.row()["ip_change_provider_job_id"] == "new-job"
     assert len(s.calls) == 2
+    with closing(s.panel.db()) as conn:
+        assert not conn.execute("SELECT 1 FROM settings WHERE key=?",
+                                (service.RECOVERY_PROBE_LOCK,)).fetchone()
+
+
+def test_fourteen_jobless_reviews_allow_exactly_one_probe(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(status=409, body={"error": {"code": "change_in_progress"}}))
+    assert s.run() == "ACCOUNT_BUSY"
+    with closing(s.panel.db()) as conn, conn:
+        # 13 further Job-less review rows, mirroring the production incident.
+        now = s.panel.utcnow()
+        for index in range(2, 15):
+            conn.execute("""INSERT INTO servers (id,server_uuid,name,current_ip,status,last_seen,
+                         created_at,updated_at,group_name,dns_family,china_check_enabled,
+                         ip_change_provider,ip_change_status,ip_change_mode,ip_change_idempotency_key,
+                         ip_change_token_enc,ip_change_last_error)
+                         VALUES (?,?,?,?,'ONLINE',?,?,?,'Default','A',1,
+                         'lala.gg','ACCOUNT_BUSY','auto_dns','stale-key-?','locked','HTTP 409')""",
+                         (index, str(index), f"blocked-{index}", f"192.0.2.{index}",
+                          now, now, now))
+    s.update("ip_change_retry_after=NULL,ip_change_last_request_at=?",
+             (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    with closing(s.panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?",
+                     ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+    with closing(s.panel.db()) as conn:
+        reference = service.recovery_probe_reference(s.panel, s.row())
+    s.responses.append(mock_response(body={"ok": True, "job": {"id": "probe-job", "status": "queued"}}))
+    assert service.start_recovery_probe(s.panel, s.id, reference)[0]
+    posts = [call for call in s.calls if call[0] == "POST"]
+    assert len(posts) == 2  # initial incident response + exactly one recovery probe
+    assert posts[1][2]["headers"]["Idempotency-Key"] != posts[0][2]["headers"]["Idempotency-Key"]
+    assert s.row()["ip_change_status"] == "POLLING"
+    assert s.row()["ip_change_provider_job_id"] == "probe-job"
+    for index in range(2, 15):
+        with closing(s.panel.db()) as conn:
+            other = conn.execute("SELECT ip_change_status FROM servers WHERE id=?", (index,)).fetchone()
+        assert other["ip_change_status"] == "ACCOUNT_BUSY"
+    # While the target task lives, the regular worker cannot claim anything else.
+    with closing(s.panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?", (s.panel.utcnow(), service.ACCOUNT_RETRY_AFTER))
+    service._worker_cycle(s.panel)
+    assert len([call for call in s.calls if call[0] == "POST"]) == 2
 
 
 def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
