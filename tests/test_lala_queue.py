@@ -65,6 +65,26 @@ def review(panel, sid, outcome):
     return service.approve_recovery(panel, sid, reference, outcome)[0]
 
 
+def test_local_vps_error_does_not_block_other_account_slot(queue):
+    panel, _ = queue
+    change(panel, 1, ip_change_status="INVALID_TOKEN", ip_change_last_error="Provider từ chối API Token.")
+    with closing(panel.db()) as conn:
+        assert not service._provider_busy(conn)
+    change(panel, 1, ip_change_status="PROVIDER_REVIEW",
+           ip_change_last_error="Chưa rõ kết quả POST. Cần đối soát.")
+    with closing(panel.db()) as conn:
+        assert service._provider_busy(conn)
+
+
+def test_legacy_marker_with_unverified_attempt_still_blocks_account(queue):
+    panel, _ = queue
+    change(panel, 1, ip_change_status="PROVIDER_REVIEW",
+           ip_change_idempotency_key="review-key", ip_change_last_error="Chưa rõ kết quả POST.")
+    with closing(panel.db()) as conn:
+        conn.execute("INSERT INTO settings(key,value) VALUES(?,?)",
+                     (service.LEGACY_REVIEW_PREFIX + "1:review-key", "review-key"))
+        assert service._provider_busy(conn)
+
 @pytest.mark.parametrize("terminal", ["completed", "succeeded", "success", "failed", "cancelled", "canceled"])
 def test_auto_manual_fifo_until_terminal(queue, terminal):
     panel, http = queue

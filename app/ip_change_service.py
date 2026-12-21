@@ -714,6 +714,42 @@ def _account_retry_pending(conn):
     return deadline is not None and datetime.now(timezone.utc) < deadline
 
 
+def _local_review_error(row):
+    """A deterministic credential/request rejection is local to this VPS."""
+    status = row["ip_change_status"]
+    error = str(row["ip_change_last_error"] or "")
+    if status in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE", "CANCELLED"):
+        return True
+    if status == "PROVIDER_REVIEW" and not row["ip_change_provider_job_id"]:
+        return any(code in error for code in ("HTTP 400", "HTTP 401", "HTTP 403"))
+    return False
+
+
+def _legacy_review_blocks_account(conn, *, except_id=None):
+    markers = conn.execute("SELECT key FROM settings WHERE key GLOB ?",
+                           (LEGACY_REVIEW_PREFIX + "*",)).fetchall()
+    for marker in markers:
+        suffix = marker[0][len(LEGACY_REVIEW_PREFIX):]
+        try:
+            server_text, attempt_key = suffix.split(":", 1)
+            server_id = int(server_text)
+        except (TypeError, ValueError):
+            return True
+        if server_id == except_id:
+            continue
+        reviewed = conn.execute("""SELECT status,message FROM ip_change_history
+            WHERE server_id=? AND idempotency_key=? ORDER BY id DESC LIMIT 1""",
+                                (server_id, attempt_key)).fetchone()
+        if reviewed and reviewed["status"] in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE", "CANCELLED", "RECOVERY_REVIEWED"):
+            continue
+        row = conn.execute("SELECT ip_change_status,ip_change_provider_job_id,ip_change_last_error "
+                           "FROM servers WHERE id=?", (server_id,)).fetchone()
+        if row is not None and _local_review_error(row):
+            continue
+        return True
+    return False
+
+
 def _provider_busy(conn, *, except_id=None, recovery_probe=False):
     probe_lock = conn.execute("SELECT value FROM settings WHERE key=?", (RECOVERY_PROBE_LOCK,)).fetchone()
     if probe_lock and not recovery_probe:
@@ -726,16 +762,23 @@ def _provider_busy(conn, *, except_id=None, recovery_probe=False):
         if (lock_pid != str(os.getpid()) or lock_server != str(except_id)
                 or lock_identity != (_process_identity(os.getpid()) or "unknown")):
             return True
-    if not recovery_probe and conn.execute("SELECT 1 FROM settings WHERE key GLOB ? LIMIT 1",
-                                           (LEGACY_REVIEW_PREFIX + "*",)).fetchone():
+    if not recovery_probe and _legacy_review_blocks_account(conn, except_id=except_id):
         return True
     if _account_retry_pending(conn):
         return True
     marks = ",".join("?" for _ in PROVIDER_STATES)
     if not recovery_probe:
-        return conn.execute(f"""SELECT 1 FROM servers
-            WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?) AND ip_change_status IN ({marks})
-              AND id IS NOT ? LIMIT 1""", (*PROVIDERS, *PROVIDER_STATES, except_id)).fetchone() is not None
+        live = conn.execute(f"""SELECT 1 FROM servers
+            WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?)
+              AND ip_change_status IN ('SUBMITTING','SUBMITTED','POLLING','REBOOTING','POST_RETRY_WAIT','ACCOUNT_BUSY')
+              AND id IS NOT ? LIMIT 1""", (*PROVIDERS, except_id)).fetchone()
+        if live:
+            return True
+        reviews = conn.execute("""SELECT id,ip_change_status,ip_change_provider_job_id,ip_change_last_error
+            FROM servers WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?)
+              AND ip_change_status='PROVIDER_REVIEW' AND id IS NOT ?""",
+                               (*PROVIDERS, except_id)).fetchall()
+        return any(not _local_review_error(row) for row in reviews)
     # A recovery probe may pass old review rows that have no Job ID. It may not
     # pass an actual provider call, retry state, or any Job-bearing task.
     return conn.execute(f"""SELECT 1 FROM servers
