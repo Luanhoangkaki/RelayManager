@@ -1229,6 +1229,7 @@ def ensure_schema():
     ip_change_service.protect_legacy_retries(sys.modules[__name__],conn)
     ip_change_service.migrate_auto_holds(conn)
     ip_change_service.resume_legacy_job_polls(conn)
+    ip_change_service.migrate_lala_queue(conn)
     conn.commit()
     conn.close()
 
@@ -8027,6 +8028,8 @@ IP_CHANGE_TASK_LABELS = {
     "VERIFIED": "Đã xác minh IPv4", "NEW_IP_BLOCKED": "IPv4 mới bị chặn",
     "RETRY_WAIT": "Đang chờ thử lại", "INVALID_TOKEN": "Token bị từ chối",
     "POST_RETRY_WAIT": "Chờ gửi lại cùng mã yêu cầu",
+    "PROVIDER_REVIEW": "Chờ đối soát với lala.gg", "ACCOUNT_BUSY": "Tài khoản lala.gg đang đổi IP",
+    "FAILED": "Provider đã kết thúc tác vụ với lỗi",
     "TOKEN_UNAVAILABLE": "Token không sử dụng được", "CANCELLED": "Đã hủy",
 }
 IP_CHANGE_TIMEZONE = ip_change_service.VN_TZ
@@ -8138,6 +8141,7 @@ def ip_change_page():
             task_reason=reason, task_summary=summary.strip(),
             request_problem=ip_change_service.request_problem(row, now, manual=True),
             recovery_reference=ip_change_service.recovery_reference(sys.modules[__name__], row, hold),
+            account_busy=task == "ACCOUNT_BUSY",
             auto_used=used, auto_today=daily.get(row["id"], 0), auto_grant_expiries=grants,
             auto_locked_until=lock_until.isoformat() if locked else "",
             auto_wait_until=wait_until.isoformat() if wait_until and now < wait_until else "",

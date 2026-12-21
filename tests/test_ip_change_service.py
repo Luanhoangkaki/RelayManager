@@ -16,8 +16,7 @@ from threading import Event
 import pytest
 import requests
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "preview/v90-codex"))
-from staging_runtime import ROOT, archive_v89, load_panel, mock_response, prepare_runtime, seed_server
+from staging_runtime import ROOT, load_panel, mock_response, prepare_runtime, seed_server
 from app import ip_change_service as service
 from app.ip_change_providers import LALA_API_URL
 from updater import deploy
@@ -71,6 +70,18 @@ class Scenario:
         service._worker_cycle(self.panel)
         return self.row()["ip_change_status"]
 
+    def poll_due(self):
+        with closing(self.panel.db()) as conn, conn:
+            conn.execute("UPDATE settings SET value=? WHERE key=?", (self.panel.utcnow(), service.ACCOUNT_RETRY_AFTER))
+        self.update("ip_change_poll_after=?,ip_change_retry_after=?", self.panel.utcnow(), self.panel.utcnow())
+        return self.run()
+
+    def approve(self, outcome="finished"):
+        with closing(self.panel.db()) as conn:
+            hold = service.auto_hold(conn, self.id)
+            reference = service.recovery_reference(self.panel, self.row(), hold)
+        return service.approve_recovery(self.panel, self.id, reference, outcome)[0]
+
     def history(self):
         return self.client.get(self.path + "/history").json["history"]
 
@@ -112,7 +123,7 @@ def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
     assert s.calls[0][2]["headers"]["Idempotency-Key"] == queued_key
     assert s.calls[0][2]["timeout"] == 8
     assert s.calls[0][2]["allow_redirects"] is False
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.poll_due() == "NEEDS_VERIFICATION"
     assert s.calls[1][1].endswith("?id=mock%20%2F%20job")
     assert s.row()["current_ip"] == "203.0.113.11"
     assert s.request().status_code == 302
@@ -120,7 +131,10 @@ def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
     assert s.run() == "VERIFIED_PENDING_DNS"
     assert s.run() == "VERIFIED_PENDING_DNS"
     assert s.row()["china_status"] == "UNKNOWN"
-    assert s.probe(True).json["china_status"] == "OK"
+    report = s.client.post("/api/v1/probe/report", headers={"Authorization": "Bearer " + s.panel.load_probe_token()},
+                           json=dict(server_uuid=s.uuid, family="ipv4", tested_ip=s.row()["current_ip"],
+                                     observed_at=s.panel.utcnow(), reachable=True, selected_port=443))
+    assert report.json["china_status"] == "OK"
     assert s.run() == "VERIFIED"
     assert [r["status"] for r in s.history()] == [
         "VERIFIED", "VERIFIED_PENDING_DNS", "NEEDS_VERIFICATION", "POLLING", "SUBMITTING", "PENDING",
@@ -146,7 +160,7 @@ def test_202_saves_job_id_and_polls_by_get(scenario, reply):
     assert s.row()["ip_change_provider_job_id"] == "fixture / job"
     if isinstance(reply.get("job"), dict):
         assert "queued" in s.history()[0]["message"]
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.poll_due() == "NEEDS_VERIFICATION"
     assert "completed" in s.history()[0]["message"]
     assert s.row()["ip_change_idempotency_key"] == key
     assert [(method, url) for method, url, _ in s.calls] == [
@@ -167,15 +181,15 @@ def test_ambiguous_post_stays_reserved(scenario, reply):
     s.configure(token=s.token)
     s.request()
     s.responses.append(mock_response(body=reply))
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     key = s.row()["ip_change_idempotency_key"]
     s.request()  # Inside the verification window a manual click stays reserved.
-    assert s.row()["ip_change_status"] == "NEEDS_VERIFICATION"
+    assert s.row()["ip_change_status"] == "PROVIDER_REVIEW"
     s.update("ip_change_last_request_at=?", "2000-01-01T00:00:00+00:00")
     s.configure(auto=True)
     s.probe(False)
     # Auto never re-posts an unconfirmed change, however old it is.
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     assert s.row()["ip_change_provider_job_id"] is None
     assert s.row()["ip_change_idempotency_key"] == key
     assert len(s.calls) == 1
@@ -187,32 +201,23 @@ def _pending_messages(s):
             "SELECT message FROM ip_change_history WHERE server_id=? AND status='PENDING' ORDER BY id", (s.id,))]
 
 
-def test_manual_supersedes_stale_verification_only_after_fresh_heartbeat(scenario):
+def test_manual_requires_provider_review_even_after_fresh_heartbeat(scenario):
     s = scenario
     s.configure(token=s.token)
     s.request()
     s.responses.append(mock_response(body={"ok": True}))
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     first_key = s.row()["ip_change_idempotency_key"]
-    s.update("ip_change_last_request_at=?,status='OFFLINE'", "2000-01-01T00:00:00+00:00")
-    s.request()  # VPS not back yet: the provider may still be rebooting it.
-    assert s.row()["ip_change_status"] == "NEEDS_VERIFICATION"
-    s.update("status='ONLINE',last_seen=?", "1999-12-31T00:00:00+00:00")
-    s.request()  # No heartbeat since the ambiguous POST.
-    assert s.row()["ip_change_status"] == "NEEDS_VERIFICATION"
+    s.update("ip_change_last_request_at=?,status='ONLINE',last_seen=?", "2000-01-01T00:00:00+00:00", s.panel.utcnow())
+    s.request()
     assert s.row()["ip_change_idempotency_key"] == first_key
-    s.update("last_seen=?", datetime.now(timezone.utc).isoformat())
-    assert s.request().status_code == 302
-    row = s.row()
-    assert row["ip_change_status"] == "PENDING" and row["ip_change_mode"] == "manual"
-    assert row["ip_change_idempotency_key"] != first_key
+    assert s.heartbeat().json["ip_changed"]
+    assert s.run() == "PROVIDER_REVIEW"
+    assert s.approve()
+    s.request()
+    assert s.row()["ip_change_status"] == "PENDING"
+    assert s.row()["ip_change_idempotency_key"] != first_key
     assert "ngừng chờ xác minh" in _pending_messages(s)[-1]
-    s.request()  # A duplicate click while queued must not queue a second change.
-    assert s.row()["ip_change_idempotency_key"] == row["ip_change_idempotency_key"]
-    s.responses.append(mock_response(body={"ok": True, "job": "manual-job"}))
-    assert s.run() == "POLLING"
-    assert s.calls[-1][2]["headers"]["Idempotency-Key"] == row["ip_change_idempotency_key"]
-    assert len(s.calls) == 2
 
 
 def test_manual_allowed_when_auto_quota_full_and_auto_on(scenario):
@@ -304,30 +309,37 @@ def test_ambiguous_transport_is_never_reposted(scenario, result):
     s.configure(token=s.token)
     s.request()
     s.responses.append(result)
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     s.request()
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     assert len(s.calls) == 1
 
 
 @pytest.mark.parametrize("header, minimum", [
     (None, 300), ("15", 300), ("600", 600),
-    (format_datetime(datetime.now(timezone.utc) + timedelta(minutes=30), usegmt=True), 1750),
+    ("http-date", 1799),
 ])
 def test_rate_limit_and_cooldown(scenario, header, minimum):
     s = scenario
     s.configure(token=s.token)
     s.request()
+    if header == "http-date":
+        header = format_datetime(datetime.now(timezone.utc) + timedelta(minutes=30), usegmt=True)
     s.responses.append(mock_response(429, headers={"Retry-After": header} if header else None))
-    assert s.run() == "RETRY_WAIT"
+    assert s.run() == "POST_RETRY_WAIT"
     retry = datetime.fromisoformat(s.row()["ip_change_retry_after"])
     assert (retry - datetime.now(timezone.utc)).total_seconds() >= minimum - 1
     s.update("ip_change_last_request_at=?", "2000-01-01T00:00:00+00:00")
     s.request()
-    assert s.run() == "RETRY_WAIT"
+    assert s.run() == "POST_RETRY_WAIT"
+    key = s.row()["ip_change_idempotency_key"]
+    with closing(s.panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?", (s.panel.utcnow(), service.ACCOUNT_RETRY_AFTER))
     s.update("ip_change_retry_after=?", "2000-01-01T00:00:00+00:00")
-    s.request()
-    assert s.row()["ip_change_status"] == "PENDING"
+    s.responses.append(mock_response(body={"ok": True, "job": "accepted"}))
+    assert s.run() == "POLLING"
+    assert [call[2]["headers"]["Idempotency-Key"] for call in s.calls] == [key, key]
+    assert [h["status"] for h in s.history()].count("PENDING") == 1
 
 
 def test_atomic_pair_and_heartbeat_during_slow_http(scenario):
@@ -362,10 +374,13 @@ def test_atomic_pair_and_heartbeat_during_slow_http(scenario):
         finally:
             unblock.set()
         assert worker.result(5) == "POLLING"
+    assert s.run() == "POLLING"
+    s.responses.append(mock_response(body={"ok": True, "job": {"status": "completed"}}))
+    assert s.poll_due() == "NEEDS_VERIFICATION"
     assert s.run() == "VERIFIED_PENDING_DNS"
     assert [e["status"] for e in s.history()].count("SUBMITTING") == 1
     assert [e["status"] for e in s.history()].count("PENDING") == 1
-    assert len(s.calls) == 1
+    assert [call[0] for call in s.calls] == ["POST", "GET"]
 
 
 def test_real_process_exit_after_claim(scenario):
@@ -387,12 +402,12 @@ requests.sessions.Session.request = stop_during_post
 ip_change_service._worker_cycle(panel)
 """
     process = subprocess.run([sys.executable, "-X", "utf8", "-c", script, str(runtime)],
-                             cwd=ROOT / "preview/v90-codex", timeout=12)
+                             cwd=ROOT / "tests", timeout=12)
     assert process.returncode == 23
     assert s.row()["ip_change_status"] == "SUBMITTING"
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     s.request()
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     assert len(s.calls) == 0
 
 
@@ -403,16 +418,14 @@ def test_resumes_persisted_pending_and_poll_retry(scenario):
     s.panel = load_panel(Path(s.panel.APP_DIR))
     s.responses.extend([mock_response(202, {"ok": True, "job": 98}, {"Retry-After": "30"}),
                         mock_response(429, headers={"Retry-After": "420"}),
-                        mock_response(body={"ok": True, "job": {"state": "completed"}})])
+                        mock_response(body={"ok": True, "job": {"status": "completed"}})])
     assert s.run() == "POLLING"
     assert s.run() == "POLLING"
     assert len(s.calls) == 1
-    s.update("ip_change_retry_after=?", "2000-01-01T00:00:00+00:00")
-    assert s.run() == "POLLING"
+    assert s.poll_due() == "POLLING"
     s.run()
     assert len(s.calls) == 2
-    s.update("ip_change_retry_after=?", "2000-01-01T00:00:00+00:00")
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.poll_due() == "NEEDS_VERIFICATION"
     assert [call[0] for call in s.calls] == ["POST", "GET", "GET"]
 
 
@@ -432,7 +445,7 @@ print(sum(thread.name == 'ip-change' for thread in enumerate()), flush=True)
 sys.stdin.readline()
 """
     args = [sys.executable, "-X", "utf8", "-c", script, runtime]
-    with subprocess.Popen(args, cwd=ROOT / "preview/v90-codex", stdin=subprocess.PIPE,
+    with subprocess.Popen(args, cwd=ROOT / "tests", stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, text=True, encoding="utf-8") as owner:
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -442,7 +455,7 @@ sys.stdin.readline()
                 except BaseException:
                     owner.kill()
                     raise
-            follower = subprocess.run(args, cwd=ROOT / "preview/v90-codex", input="\n",
+            follower = subprocess.run(args, cwd=ROOT / "tests", input="\n",
                                       capture_output=True, encoding="utf-8", timeout=12, check=True)
             assert follower.stdout.strip() == "0"
         finally:
@@ -451,7 +464,7 @@ sys.stdin.readline()
                 owner.stdin.flush()
                 owner.wait(timeout=12)
     assert owner.returncode == 0
-    resumed = subprocess.run(args, cwd=ROOT / "preview/v90-codex", input="\n",
+    resumed = subprocess.run(args, cwd=ROOT / "tests", input="\n",
                              capture_output=True, encoding="utf-8", timeout=12, check=True)
     assert resumed.stdout.strip() == "1"
 
@@ -481,9 +494,9 @@ def test_ipv6_and_legacy_block_cannot_verify_or_trigger_post(scenario):
     assert s.run() == "IDLE"
     s.request()
     s.responses.append(mock_response(body={"ok": True}))
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     assert s.heartbeat("2001:db8:2::11").status_code == 200
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     assert s.row()["ip_change_seen_ip"] is None
 
 
@@ -574,25 +587,26 @@ def test_echoed_token_never_becomes_job_id(scenario):
     s.configure(token=s.token)
     s.request()
     s.responses.append(mock_response(body={"ok": True, "job": "echo " + s.token}))
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.run() == "PROVIDER_REVIEW"
     assert s.token not in str(s.history())
     assert s.row()["ip_change_provider_job_id"] is None
 
 
-def test_rejected_get_token_stays_disabled_after_ipv4_verification(scenario):
+def test_rejected_get_token_stays_locked_through_ipv4_change(scenario):
     s = scenario
     s.configure(token=s.token)
     s.request()
     s.responses.extend([mock_response(body={"ok": True, "job": "job-a"}), mock_response(403)])
     assert s.run() == "POLLING"
-    assert s.run() == "NEEDS_VERIFICATION"
+    assert s.poll_due() == "PROVIDER_REVIEW"
     assert s.heartbeat().status_code == 200
-    assert s.run() == "VERIFIED_PENDING_DNS"
     s.probe(True)
-    assert s.run() == "VERIFIED"
     s.update("ip_change_last_request_at=?", "2000-01-01T00:00:00+00:00")
     s.request()
-    assert s.run() == "VERIFIED"
+    assert s.run() == "PROVIDER_REVIEW"
+    s.configure(token=secrets.token_urlsafe(32))
+    assert s.row()["ip_change_token_rejected"]
+    assert s.approve()
     s.configure(token=secrets.token_urlsafe(32))
     s.request()
     assert s.row()["ip_change_status"] == "PENDING"
@@ -621,7 +635,13 @@ def test_package_migration_and_updater_rollback(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "wake_worker", lambda *a, **kw: None)
     old = tmp_path / "installed"
     production = ("VERSION", "app", "updater", "templates", "static", "requirements.txt")
-    archive_v89(old, *production)
+    baseline_version, candidate_version = "v8.9.9.118", "v8.9.9.119"
+    baseline_archive = tmp_path / "baseline.tar"
+    subprocess.run(["git", "archive", "-o", str(baseline_archive), baseline_version, *production],
+                   cwd=ROOT, check=True)
+    with tarfile.open(baseline_archive) as tar:
+        tar.extractall(old, filter="data")
+    baseline_service = (old / "app/ip_change_service.py").read_bytes()
 
     def monitor_definition(path):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -637,9 +657,9 @@ def test_package_migration_and_updater_rollback(tmp_path, monkeypatch):
         before = dict(conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone())
 
     staging = tmp_path / "source"
-    archive_v89(staging, *production)
-    changed = ("app/main.py", "app/china_probe.py", "app/ip_change_providers.py", "app/ip_change_service.py",
-               "templates/base.html", "templates/servers.html", "static/ip-change.css")
+    shutil.copytree(old, staging)
+    changed = ("VERSION", "app/main.py", "app/ip_change_providers.py", "app/ip_change_service.py",
+               "templates/ip_change.html")
     for name in changed:
         (staging / name).write_bytes((ROOT / name).read_bytes().replace(b"\r\n", b"\n"))
     archive = tmp_path / "candidate.tar.gz"
@@ -651,15 +671,15 @@ def test_package_migration_and_updater_rollback(tmp_path, monkeypatch):
     files = deploy.list_package_files(candidate)
     assert set(changed) <= set(files)
     assert not any(name.startswith(("config/", "data/", "tests/", "preview/")) for name in files)
-    assert deploy.verify_package(candidate, "v8.9.9.89", "v8.9.9.88") == "v8.9.9.89"
+    assert deploy.verify_package(candidate, candidate_version, baseline_version) == candidate_version
     assert deploy.check_compatibility(old, candidate)[0]
     with pytest.raises(deploy.DeploymentError):
-        deploy.verify_package(candidate, "v8.9.9.89", "v8.9.9.89")
+        deploy.verify_package(candidate, candidate_version, candidate_version)
 
     shutil.copytree(prepare / "config", old / "config")
     shutil.copytree(prepare / "data", old / "data")
-    backup, manifest = deploy.create_backup(old, tmp_path / "backup", "v8.9.9.89",
-                                            "v8.9.9.89", files, hashlib.sha256(archive.read_bytes()).hexdigest())
+    backup, manifest = deploy.create_backup(old, tmp_path / "backup", baseline_version,
+                                            candidate_version, files, hashlib.sha256(archive.read_bytes()).hexdigest())
     deploy.deploy_package_files(candidate, files, old)
     migrated = load_panel(old, old)
     migrated.ensure_schema()
@@ -673,11 +693,11 @@ def test_package_migration_and_updater_rollback(tmp_path, monkeypatch):
     callbacks = []
     rolled_back, message = deploy._rollback(
         old, backup, manifest, lambda cmd: callbacks.append(cmd), "mock-restart",
-        lambda version: version == "v8.9.9.89", lambda *_: None)
+        lambda version: version == baseline_version, lambda *_: None)
     assert rolled_back, message
     assert callbacks == ["mock-restart"]
     assert Path(migrated.DB_PATH).read_bytes() == db_bytes
-    assert not (old / "app/ip_change_service.py").exists()
+    assert (old / "app/ip_change_service.py").read_bytes() == baseline_service
     restored = load_panel(old, old)
     assert restored.app.test_client().get("/health").json["ok"]
     with closing(restored.db()) as conn:

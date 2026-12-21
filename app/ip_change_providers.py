@@ -20,7 +20,7 @@ _FIELD_NAMES = frozenset((
     "token", "ip", "ipv4", "key", "idempotency_key",
 ))
 _CONFLICT_CODES = frozenset((
-    "request_in_progress", "job_in_progress", "idempotency_conflict", "idempotency_key_reused",
+    "change_in_progress", "request_in_progress", "job_in_progress", "idempotency_conflict", "idempotency_key_reused",
 ))
 _DIAGNOSTIC_CODES = _CONFLICT_CODES | {"invalid_token", "rate_limited", "invalid_request",
                                         "unauthorized", "forbidden"}
@@ -29,12 +29,14 @@ _JSON_TYPES = {dict: "object", list: "array", str: "string", int: "number",
 
 
 def _provider_code(body):
-    if isinstance(body, dict):
-        code = body.get("code")
-        if code is None and isinstance(body.get("error"), dict):
-            code = body["error"].get("code")
-        return code
-    return None
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    codes = (body.get("code"), body.get("error_code"), error.get("code") if isinstance(error, dict) else error)
+    for code in codes:
+        if isinstance(code, str) and code.strip().lower() == "change_in_progress":
+            return "change_in_progress"
+    return next((code for code in codes if code is not None), None)
 
 
 def _post_summary(body, code):
@@ -144,6 +146,16 @@ class ProviderResponse:
                 return label
         return None
 
+    def status_for_job(self, job_id: str) -> Optional[str]:
+        label = self.job_status
+        if label:
+            for fields, key in ((self.body["job"], "id"), (self.body, "job_id")):
+                if key in fields:
+                    value = fields[key]
+                    if type(value) not in (int, str) or str(value).strip() != job_id:
+                        return None
+        return label
+
 
 class IpChangeProvider:
     name = "base"
@@ -168,7 +180,7 @@ class LalaLightsailProvider(IpChangeProvider):
             "Authorization": "Bearer " + token,
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "RelayManager-IPChange/8.9.9.90",
+            "User-Agent": "RelayManager-IPChange/8.9.9.119",
         }
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
@@ -245,15 +257,15 @@ class LalaLightsailProvider(IpChangeProvider):
                                 status_code=status, detail=detail,
                                 job_id=explicit_scalar_job_id(body, nested=False))
         if status in (401, 403):
-            raise ProviderError("provider token rejected", kind="invalid_token", status_code=status)
+            raise ProviderError("provider token rejected", kind="invalid_token", status_code=status, retry_after=retry_after)
         if status >= 500:
             raise ProviderError("provider unavailable", kind="temporary", retry_after=retry_after,
                                 status_code=status)
         if status >= 400:
-            raise ProviderError("provider request rejected", kind="rejected", status_code=status)
+            raise ProviderError("provider request rejected", kind="rejected", status_code=status, retry_after=retry_after)
         if not 200 <= status < 300:
             raise ProviderError("provider returned an unexpected HTTP status", kind="temporary",
-                                status_code=status)
+                                status_code=status, retry_after=retry_after)
 
     def request_change(self, token: str, idempotency_key: str, timeout: float = 8.0) -> ProviderResponse:
         return self._call("POST", token, key=idempotency_key, timeout=timeout,

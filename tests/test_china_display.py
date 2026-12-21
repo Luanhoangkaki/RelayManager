@@ -265,13 +265,20 @@ def test_auto_rechecks_block_before_post(panel, monkeypatch, mode):
     token = "fixture-token"
     monkeypatch.setattr(panel, "ip_change_mainland_probe", lambda: ("fixture", "secret", "source"))
     since = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    update(panel, ip_change_status="SUBMITTING", ip_change_mode=mode, ip_change_blocked_ip=V4,
+    cfg = panel.load_settings()
+    cfg["traffic_data_check_enabled"] = True
+    cycle = panel._traffic_cycle_info(cfg, datetime.now(timezone.utc))[0]
+    update(panel, ip_change_status="SUBMITTING", ip_change_auto_enabled=1, agent_token_hash="agent",
+           traffic_month_key=cycle, traffic_updated_at=now, traffic_last_raw_bytes=0,
+           ip_change_mode=mode, ip_change_blocked_ip=V4,
            ip_change_last_request_at=now, ip_change_idempotency_key="attempt",
            ip_change_provider="lala.gg", ip_change_token_enc=panel.encrypt_text(token),
            ip_change_ipv4_confirmed_at=now, ip_change_ip_since=since,
            china_probe_port=443, china_outbound_status="OK", china_outbound_last_check=now, ip_change_outbound_ip=V4)
     with closing(panel.db()) as conn, conn:
-        row = conn.execute("SELECT * FROM servers WHERE id=1").fetchone()
+        conn.execute("UPDATE vps_groups SET traffic_limit_gb=100 WHERE name='Default'")
+        row = dict(conn.execute("SELECT * FROM servers WHERE id=1").fetchone(),
+                   grant_at=now, ip_change_last_request_at=None)
         ip_change_service._reserve_key(panel, conn, row, token)
     assert ip_change_service._post_guard(panel, row, token)[0] == "CANCELLED"
     with closing(panel.db()) as conn, conn:

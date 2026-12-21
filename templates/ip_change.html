@@ -173,8 +173,8 @@
                   <input type="hidden" name="attempt" value="{{s.recovery_reference}}">
                   <label>Đối soát tác vụ <select name="provider_outcome" required>
                     <option value="">Chọn kết quả từ provider</option>
-                    <option value="finished">Đã kết thúc, IP không đổi</option>
-                    <option value="not_accepted">Chưa tiếp nhận yêu cầu</option>
+                    <option value="finished">Provider xác nhận tác vụ đã kết thúc</option>
+                    {% if not s.account_busy %}<option value="not_accepted">Chưa tiếp nhận yêu cầu</option>{% endif %}
                   </select></label>
                   <button class="ip-api-button small" type="submit">Xác nhận kết quả</button>
                 </form>
