@@ -38,6 +38,7 @@ PROVIDER_STATES = ("SUBMITTING", "SUBMITTED", "POLLING", "REBOOTING", "POST_RETR
 VERIFICATION_STATES = ("NEEDS_VERIFICATION", "RECOVERY_APPROVED", "VERIFIED_PENDING_DNS")
 RUNNING_STATES = tuple(state for state in ACTIVE_STATES if state not in VERIFICATION_STATES)
 PROVIDERS = ("lala.gg", "lala", "lala_lightsail")
+TERMINAL_JOB_LABELS = ("completed", "succeeded", "success", "failed", "cancelled", "canceled")
 KEY_RESERVATION_PREFIX = "ip_change_key_v102:"
 AUTO_HOLD_PREFIX = "ip_change_auto_hold_v105:"
 AUTO_HOLD_MIGRATION = "ip_change_auto_holds_v105"
@@ -241,8 +242,8 @@ def migrate_lala_queue(conn):
     marker = "ip_change_lala_queue_v119"
     if conn.execute("SELECT 1 FROM settings WHERE key=?", (marker,)).fetchone():
         return
-    # A v118 hold can outlive its server's current attempt. Only the explicit
-    # recovery of that specific attempt may remove its upgrade barrier.
+    # A v118 hold can outlive its server's current attempt. Keep its identity
+    # so the account gate can check the original attempt's provider history.
     conn.execute("""INSERT OR IGNORE INTO settings(key,value)
         SELECT ? || substr(key, ?), value FROM settings WHERE key GLOB ?""",
                  (LEGACY_REVIEW_PREFIX, len(AUTO_HOLD_PREFIX) + 1, AUTO_HOLD_PREFIX + "*"))
@@ -725,6 +726,24 @@ def _local_review_error(row):
     return False
 
 
+def _legacy_attempt_finished(history):
+    # v118 could poll a conflict's Job ID, which may belong to another VPS.
+    legacy_conflict = any("[Chẩn đoán: conflict, HTTP 409" in (event["message"] or "") for event in history)
+    for event in history:
+        if not event["provider_job_id"]:
+            continue
+        for label in TERMINAL_JOB_LABELS:
+            terminal = f"Trạng thái lala.gg: {label}."
+            if event["status"] in ("NEEDS_VERIFICATION", "FAILED") and event["message"] == terminal:
+                return True
+            if not legacy_conflict and event["status"] in ("POLLING", "NEEDS_VERIFICATION") and event["message"] in (
+                f"Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4. {terminal}",
+                f"Đã nhận Job ID. Chờ kiểm tra và heartbeat. {terminal}",
+            ):
+                return True
+    return False
+
+
 def _legacy_review_blocks_account(conn, *, except_id=None):
     markers = conn.execute("SELECT key FROM settings WHERE key GLOB ?",
                            (LEGACY_REVIEW_PREFIX + "*",)).fetchall()
@@ -737,13 +756,18 @@ def _legacy_review_blocks_account(conn, *, except_id=None):
             return True
         if server_id == except_id:
             continue
-        reviewed = conn.execute("""SELECT status,message FROM ip_change_history
-            WHERE server_id=? AND idempotency_key=? ORDER BY id DESC LIMIT 1""",
-                                (server_id, attempt_key)).fetchone()
-        if reviewed and reviewed["status"] in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE", "CANCELLED", "RECOVERY_REVIEWED"):
+        if not attempt_key:
+            return True
+        history = conn.execute("""SELECT status,message,provider_job_id FROM ip_change_history
+            WHERE server_id=? AND idempotency_key=? ORDER BY id DESC""",
+                               (server_id, attempt_key)).fetchall()
+        if history and history[0]["status"] in ("INVALID_TOKEN", "TOKEN_UNAVAILABLE", "CANCELLED", "RECOVERY_REVIEWED"):
+            continue
+        if _legacy_attempt_finished(history):
             continue
         row = conn.execute("SELECT ip_change_status,ip_change_provider_job_id,ip_change_last_error "
-                           "FROM servers WHERE id=?", (server_id,)).fetchone()
+                           "FROM servers WHERE id=? AND ip_change_idempotency_key=?",
+                           (server_id, attempt_key)).fetchone()
         if row is not None and _local_review_error(row):
             continue
         return True
@@ -1153,7 +1177,7 @@ def _submit(main, row, token):
 
 def _finish_terminal(main, row, expected, job_id, response):
     label = response.status_for_job(job_id)
-    if label not in ("completed", "succeeded", "success", "failed", "cancelled", "canceled"):
+    if label not in TERMINAL_JOB_LABELS:
         return False
     failed = label in ("failed", "cancelled", "canceled")
     _finish(main, row, expected, "FAILED" if failed else "NEEDS_VERIFICATION",

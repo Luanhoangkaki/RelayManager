@@ -85,6 +85,80 @@ def test_legacy_marker_with_unverified_attempt_still_blocks_account(queue):
                      (service.LEGACY_REVIEW_PREFIX + "1:review-key", "review-key"))
         assert service._provider_busy(conn)
 
+
+def test_31_legacy_holds_release_account_after_provider_completion(queue):
+    panel, http = queue
+    now = datetime.now(timezone.utc)
+    statuses = ["VERIFIED"] * 16 + ["NEW_IP_BLOCKED"] * 8 + ["NEEDS_VERIFICATION"] * 7
+    with closing(panel.db()) as conn, conn:
+        for sid, status in enumerate(statuses, start=4):
+            attempt = f"attempt-{sid}"
+            job = f"job-{sid}"
+            conn.execute("""INSERT INTO servers(id,server_uuid,name,created_at,updated_at,
+                            ip_change_status,ip_change_idempotency_key,ip_change_provider_job_id)
+                            VALUES (?,?,?,?,?,?,?,?)""",
+                         (sid, attempt, attempt, now.isoformat(), now.isoformat(), status, attempt, job))
+            server = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
+            service._hold_auto(conn, server)
+            conn.execute("INSERT INTO settings(key,value) VALUES (?,?)",
+                         (service.LEGACY_REVIEW_PREFIX + f"{sid}:{attempt}", attempt))
+            terminal = "Trạng thái lala.gg: completed."
+            if sid % 2:
+                terminal = "Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4. " + terminal
+            service._insert_history(conn, server, "NEEDS_VERIFICATION", terminal, now, job)
+            service._insert_history(conn, server, status, "Kết quả xác minh IPv4.", now, job)
+        conn.execute("INSERT INTO settings(key,value) VALUES (?,?)",
+                     (service.ACCOUNT_RETRY_AFTER, (now + timedelta(minutes=5)).isoformat()))
+
+    enable_auto(panel, 1)
+    http.side_effect = [reply("queued")]
+    service._worker_cycle(panel)
+    assert row(panel, 1)["ip_change_status"] == "PENDING"
+    http.assert_not_called()
+    with closing(panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?", (now.isoformat(), service.ACCOUNT_RETRY_AFTER))
+
+    service._worker_cycle(panel)
+    service._worker_cycle(panel)
+    assert row(panel, 1)["ip_change_status"] == "POLLING"
+    assert [c.args[0] for c in http.call_args_list] == ["POST"]
+    with closing(panel.db()) as conn:
+        assert set(service.auto_holds(conn)) == set(range(4, 35))
+        assert conn.execute("SELECT COUNT(*) FROM settings WHERE key GLOB ?",
+                            (service.LEGACY_REVIEW_PREFIX + "*",)).fetchone()[0] == 31
+    assert review(panel, 4, "finished")
+    with closing(panel.db()) as conn:
+        assert not service.auto_hold(conn, 4)
+        assert service.auto_hold(conn, 5)
+
+
+@pytest.mark.parametrize("evidence", ["china_ok", "running", "other_attempt", "legacy_conflict"])
+def test_legacy_connectivity_history_without_provider_proof_blocks_post(queue, evidence):
+    panel, http = queue
+    now = datetime.now(timezone.utc)
+    change(panel, 1, ip_change_status="VERIFIED", ip_change_idempotency_key="old",
+           ip_change_provider_job_id="job")
+    server = row(panel, 1)
+    with closing(panel.db()) as conn, conn:
+        service._hold_auto(conn, server)
+        conn.execute("INSERT INTO settings(key,value) VALUES (?,?)", (service.LEGACY_REVIEW_PREFIX + "1:old", "old"))
+        if evidence == "running":
+            service._insert_history(conn, server, "POLLING", "Trạng thái lala.gg: running.", now, "job")
+        elif evidence == "other_attempt":
+            service._insert_history(conn, dict(server, ip_change_idempotency_key="other"), "NEEDS_VERIFICATION",
+                                    "Trạng thái lala.gg: completed.", now, "job")
+        elif evidence == "legacy_conflict":
+            service._insert_history(conn, server, "POLLING", "[Chẩn đoán: conflict, HTTP 409]", now, "job")
+            service._insert_history(conn, server, "NEEDS_VERIFICATION",
+                                    "Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4. "
+                                    "Trạng thái lala.gg: completed.", now, "job")
+        service._insert_history(conn, server, "VERIFIED", "Đã xác minh kết nối IPv4 mới.", now, "job")
+    enable_auto(panel, 2)
+    service._worker_cycle(panel)
+    assert row(panel, 2)["ip_change_status"] == "PENDING"
+    http.assert_not_called()
+
+
 @pytest.mark.parametrize("terminal", ["completed", "succeeded", "success", "failed", "cancelled", "canceled"])
 def test_auto_manual_fifo_until_terminal(queue, terminal):
     panel, http = queue
