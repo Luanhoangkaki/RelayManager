@@ -114,6 +114,90 @@ def scenario(tmp_path, monkeypatch):
     return case
 
 
+def test_recovery_probe_crash_releases_lock_after_quarantine_without_repost(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(status=409, body={"error": {"code": "change_in_progress"}}))
+    assert s.run() == "ACCOUNT_BUSY"
+    s.update("ip_change_retry_after=NULL,ip_change_last_request_at=?",
+             (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    with closing(s.panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?",
+                     ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+
+    entered, finish = Event(), Event()
+    def delayed_reply():
+        entered.set()
+        assert finish.wait(5)
+        return mock_response(body={"ok": True, "job": {"id": "late-job", "status": "queued"}})
+    s.responses.append(delayed_reply)
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(s.probe_recovery)
+    assert entered.wait(5)
+    with closing(s.panel.db()) as conn, conn:
+        lock = conn.execute("SELECT value FROM settings WHERE key=?", (service.RECOVERY_PROBE_LOCK,)).fetchone()
+        assert lock
+        fields = lock[0].split("|", 3)
+        assert len(fields) == 4
+        expired = (datetime.now(timezone.utc) - service.RECOVERY_PROBE_MAX_AGE - timedelta(seconds=1)).isoformat()
+        # Simulate the owning process being dead, with an old lease timestamp.
+        conn.execute("UPDATE settings SET value=? WHERE key=?",
+                     (f"2147483647|{s.id}|dead-process|{expired}", service.RECOVERY_PROBE_LOCK))
+        # Exercise the dead-owner branch without relying on OS process lookup.
+        from unittest.mock import patch
+        with patch.object(service, "_process_identity", side_effect=lambda pid: None):
+            service._expire_recovery_probe_lock(conn, datetime.now(timezone.utc))
+    # Simulate the worker starting after the route process died. It quarantines
+    # the account and returns the task to review without issuing another POST.
+    s.run()
+    row = s.row()
+    assert row["ip_change_status"] == "PROVIDER_REVIEW"
+    assert row["ip_change_provider_job_id"] is None
+    assert service._account_retry_pending(s.panel.db())
+    with closing(s.panel.db()) as conn:
+        failed = conn.execute("SELECT ip_change_status FROM servers WHERE id=?", (s.id,)).fetchone()
+        assert failed["ip_change_status"] == "PROVIDER_REVIEW"
+        assert not conn.execute("SELECT 1 FROM ip_change_attempts WHERE server_id=? AND mode='auto'", (s.id,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM settings WHERE key=?", (service.RECOVERY_PROBE_LOCK,)).fetchone()
+    assert len([call for call in s.calls if call[0] == "POST"]) == 2
+    finish.set()
+    future.result(timeout=5)
+    pool.shutdown(wait=True)
+    assert s.row()["ip_change_status"] == "PROVIDER_REVIEW"
+    assert len([call for call in s.calls if call[0] == "POST"]) == 2
+
+
+def test_recovery_probe_inflight_is_not_reconciled_as_orphan(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(status=409, body={"error": {"code": "change_in_progress"}}))
+    assert s.run() == "ACCOUNT_BUSY"
+    s.update("ip_change_retry_after=NULL,ip_change_last_request_at=?",
+             (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    with closing(s.panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?",
+                     ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+    entered, finish = Event(), Event()
+    def delayed_reply():
+        entered.set()
+        assert finish.wait(5)
+        return mock_response(body={"ok": True})
+    s.responses.append(delayed_reply)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(s.probe_recovery)
+        assert entered.wait(5)
+        assert s.row()["ip_change_status"] == "SUBMITTING"
+        s.run()
+        assert s.row()["ip_change_status"] == "SUBMITTING"
+        finish.set()
+        assert future.result(timeout=5)[0]
+    assert s.row()["ip_change_status"] == "PROVIDER_REVIEW"
+    assert not any("Tác vụ bị gián đoạn" in event["message"] for event in s.history())
+    assert len([call for call in s.calls if call[0] == "POST"]) == 2
+
+
 def test_admin_recovery_probe_409_holds_without_retry(scenario):
     s = scenario
     s.configure(token=s.token)

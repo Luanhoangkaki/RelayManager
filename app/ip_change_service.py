@@ -44,6 +44,8 @@ AUTO_HOLD_MIGRATION = "ip_change_auto_holds_v105"
 LEGACY_REVIEW_PREFIX = "ip_change_lala_legacy_review_v119:"
 ACCOUNT_RETRY_AFTER = "ip_change_lala_retry_after_v119"
 RECOVERY_PROBE_LOCK = "ip_change_lala_recovery_probe_v121"
+RECOVERY_PROBE_MAX_AGE = timedelta(minutes=5)
+RECOVERY_PROBE_QUARANTINE = timedelta(minutes=5)
 POST_STARTED_SUFFIX = ":post"
 UNSENT_PREFIX = "Chưa gửi được yêu cầu tới provider (không kết nối được)."
 
@@ -605,6 +607,107 @@ DUPLICATE_TOKEN_MESSAGE = ("API Token đang trùng với VPS khác cùng provide
                            "Hãy nhập Token riêng cho từng VPS.")
 
 
+def _process_identity(pid):
+    """Return an OS process-incarnation token to protect against PID reuse."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return None
+            creation, exit_time, kernel, user = (wintypes.FILETIME(), wintypes.FILETIME(),
+                                                  wintypes.FILETIME(), wintypes.FILETIME())
+            try:
+                ok = ctypes.windll.kernel32.GetProcessTimes(
+                    handle, ctypes.byref(creation), ctypes.byref(exit_time),
+                    ctypes.byref(kernel), ctypes.byref(user))
+                if not ok:
+                    return None
+                return f"{creation.dwHighDateTime:08x}{creation.dwLowDateTime:08x}"
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except (AttributeError, OSError, ValueError):
+            return None
+    try:
+        with open(f"/proc/{int(pid)}/stat", "r", encoding="ascii") as stream:
+            fields = stream.read().rsplit(")", 1)[1].split()
+        with open("/proc/sys/kernel/random/boot_id", "r", encoding="ascii") as stream:
+            boot = stream.read().strip()
+        return boot + ":" + fields[19]  # proc field 22 (starttime), after pid/comm.
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _process_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return os.name == "nt"
+
+
+def _recovery_probe_owner(server_id):
+    pid = os.getpid()
+    return f"{pid}|{server_id}|{_process_identity(pid) or 'unknown'}|{datetime.now(timezone.utc).isoformat()}"
+
+
+def _recovery_probe_lock_active(conn, now=None):
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (RECOVERY_PROBE_LOCK,)).fetchone()
+    if not row:
+        return False
+    try:
+        pid_text, server_text, identity, created = row[0].split("|", 3)
+        pid = int(pid_text)
+        int(server_text)
+    except (AttributeError, TypeError, ValueError):
+        return True
+    actual = _process_identity(pid)
+    if actual is not None:
+        return actual == identity
+    # An uninspectable owner is treated as active. Never infer that a request
+    # ended from wall-clock age alone (requests timeout is not a total deadline).
+    return True
+
+
+def _expire_recovery_probe_lock(conn, now):
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (RECOVERY_PROBE_LOCK,)).fetchone()
+    if not row:
+        return False
+    try:
+        pid_text, server_text, identity, created = row[0].split("|", 3)
+        pid, server_id = int(pid_text), int(server_text)
+        started = _parse(created)
+    except (AttributeError, TypeError, ValueError):
+        pid, server_id, identity, started = None, None, None, None
+    if pid is not None:
+        actual = _process_identity(pid)
+        # Do not expire on age: requests' connect/read timeout is not a total
+        # wall-clock bound, and a live owner may still have its POST in-flight.
+        if actual is None:
+            if started is None or timedelta(0) <= now - started < RECOVERY_PROBE_MAX_AGE:
+                return False
+        elif actual == identity:
+            return False
+    deadline = (now + RECOVERY_PROBE_QUARANTINE).isoformat()
+    conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)",
+                 (ACCOUNT_RETRY_AFTER, deadline))
+    if server_id is not None:
+        fresh = conn.execute("SELECT * FROM servers WHERE id=? AND ip_change_status IN ('PENDING','SUBMITTING')",
+                             (server_id,)).fetchone()
+        if fresh is not None:
+            _hold_auto(conn, fresh)
+            _transition(conn, fresh, "PROVIDER_REVIEW",
+                        "Recovery probe bị gián đoạn; trạng thái POST chưa xác minh. Giữ khóa, không tự gửi lại.",
+                        now, job_id=None, error=True)
+    conn.execute("DELETE FROM settings WHERE key=?", (RECOVERY_PROBE_LOCK,))
+    return True
+
+
 def _account_retry_pending(conn):
     stored = conn.execute("SELECT value FROM settings WHERE key=?", (ACCOUNT_RETRY_AFTER,)).fetchone()
     deadline = _parse(stored[0]) if stored else None
@@ -613,8 +716,16 @@ def _account_retry_pending(conn):
 
 def _provider_busy(conn, *, except_id=None, recovery_probe=False):
     probe_lock = conn.execute("SELECT value FROM settings WHERE key=?", (RECOVERY_PROBE_LOCK,)).fetchone()
-    if probe_lock and not (recovery_probe and probe_lock[0] == str(except_id)):
+    if probe_lock and not recovery_probe:
         return True
+    if probe_lock and recovery_probe:
+        try:
+            lock_pid, lock_server, lock_identity, _created = probe_lock[0].split("|", 3)
+        except ValueError:
+            return True
+        if (lock_pid != str(os.getpid()) or lock_server != str(except_id)
+                or lock_identity != (_process_identity(os.getpid()) or "unknown")):
+            return True
     if not recovery_probe and conn.execute("SELECT 1 FROM settings WHERE key GLOB ? LIMIT 1",
                                            (LEGACY_REVIEW_PREFIX + "*",)).fetchone():
         return True
@@ -698,11 +809,12 @@ def start_recovery_probe(main, server_id, reference):
     """Queue exactly one admin-confirmed manual POST for a Job-less review."""
     with closing(main.db()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
+        now = datetime.now(timezone.utc)
+        _expire_recovery_probe_lock(conn, now)
         row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
         expected = recovery_probe_reference(main, row)
         if not expected or not hmac.compare_digest(expected.encode(), (reference or "").encode()):
             return False, "Tác vụ đã thay đổi hoặc không còn đủ điều kiện thử đối soát."
-        now = datetime.now(timezone.utc)
         wait_until = request_wait_until(row)
         # A 409 Retry-After is an account-level barrier stored on settings. Once
         # it has elapsed, the explicit admin probe may proceed; never retry on
@@ -720,8 +832,8 @@ def start_recovery_probe(main, server_id, reference):
             return False, "IPv4 hiện tại đã thay đổi; không gửi thử đối soát."
         if _provider_busy(conn, except_id=server_id, recovery_probe=True):
             return False, "Tài khoản lala.gg còn tác vụ đang chạy hoặc đang trong Retry-After."
-        conn.execute("INSERT INTO settings(key,value) VALUES(?,?)",
-                     (RECOVERY_PROBE_LOCK, str(server_id)))
+        owner = _recovery_probe_owner(server_id)
+        conn.execute("INSERT INTO settings(key,value) VALUES(?,?)", (RECOVERY_PROBE_LOCK, owner))
         conn.execute("DELETE FROM settings WHERE key GLOB ?",
                      (LEGACY_REVIEW_PREFIX + f"{server_id}:*",))
         _release_key(conn, row)
@@ -735,8 +847,7 @@ def start_recovery_probe(main, server_id, reference):
         return True, "Đã gửi đúng một lượt thử đối soát; kết quả không chắc chắn vẫn giữ khóa."
     finally:
         with closing(main.db()) as conn, conn:
-            conn.execute("DELETE FROM settings WHERE key=? AND value=?",
-                         (RECOVERY_PROBE_LOCK, str(server_id)))
+            conn.execute("DELETE FROM settings WHERE key=? AND value=?", (RECOVERY_PROBE_LOCK, owner))
 
 
 def _claim(main, server_id, recovery_probe=False):
@@ -1182,9 +1293,30 @@ def _reconcile(main, row, cfg, probe, now):
         _finish(main, row, status, "POLLING", "Tiếp tục kiểm tra Job ID bằng GET.", job_id=job_id)
         return True
     if status in ("SUBMITTING", "SUBMITTED", "REBOOTING") or (status == "POLLING" and not job_id):
-        # Only the elected worker can get here, with no POST in flight.
-        _finish(main, row, status, "PROVIDER_REVIEW",
-                "Tác vụ bị gián đoạn. Chờ đối soát với provider.", job_id=job_id, error=True, hold_auto=True)
+        # Claiming a recovery probe and checking for stale work are serialized
+        # under SQLite's writer lock. A route-thread POST remains SUBMITTING
+        # until its response is committed; the worker must not call it orphaned.
+        with closing(main.db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if _expire_recovery_probe_lock(conn, now):
+                return True
+            fresh = conn.execute("SELECT * FROM servers WHERE id=? AND ip_change_status=? "
+                                 "AND ip_change_idempotency_key IS ?",
+                                 (row["id"], status, row["ip_change_idempotency_key"])).fetchone()
+            if fresh is None:
+                return True
+            probe = conn.execute("SELECT value FROM settings WHERE key=?", (RECOVERY_PROBE_LOCK,)).fetchone()
+            if probe:
+                try:
+                    lock_pid, lock_server, lock_identity, _created = probe[0].split("|", 3)
+                except ValueError:
+                    return True
+                if (lock_pid == str(os.getpid()) and lock_server == str(row["id"])
+                        and lock_identity == (_process_identity(os.getpid()) or "unknown")):
+                    return True
+            _transition(conn, fresh, "PROVIDER_REVIEW",
+                        "Tác vụ bị gián đoạn. Chờ đối soát với provider.", now,
+                        job_id=fresh["ip_change_provider_job_id"], error=True)
         return True
     if status in PROVIDER_STATES:
         # Only a provider result or an explicit review can end this phase.
@@ -1280,7 +1412,9 @@ def _worker_cycle(main):
         elif status == "RECOVERY_APPROVED" or status not in ACTIVE_STATES:
             _enqueue_auto(main, row["id"])
 
-    with closing(main.db()) as conn:
+    with closing(main.db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _expire_recovery_probe_lock(conn, datetime.now(timezone.utc))
         if _provider_busy(conn):
             return
         pending = conn.execute("""SELECT s.id FROM servers s WHERE ip_change_status='PENDING'
