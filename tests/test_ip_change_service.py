@@ -114,7 +114,8 @@ def scenario(tmp_path, monkeypatch):
     return case
 
 
-def test_recovery_probe_crash_releases_lock_after_quarantine_without_repost(scenario):
+@pytest.mark.parametrize("actual_identity", [None, "reused-pid"], ids=["dead-owner", "reused-pid"])
+def test_recovery_probe_crash_releases_lock_after_quarantine_without_repost(scenario, actual_identity):
     s = scenario
     s.configure(token=s.token)
     s.request()
@@ -141,13 +142,13 @@ def test_recovery_probe_crash_releases_lock_after_quarantine_without_repost(scen
         fields = lock[0].split("|", 3)
         assert len(fields) == 4
         expired = (datetime.now(timezone.utc) - service.RECOVERY_PROBE_MAX_AGE - timedelta(seconds=1)).isoformat()
-        # Simulate the owning process being dead, with an old lease timestamp.
+        # Simulate a missing owner or a PID that now belongs to another process.
         conn.execute("UPDATE settings SET value=? WHERE key=?",
                      (f"2147483647|{s.id}|dead-process|{expired}", service.RECOVERY_PROBE_LOCK))
-        # Exercise the dead-owner branch without relying on OS process lookup.
         from unittest.mock import patch
-        with patch.object(service, "_process_identity", side_effect=lambda pid: None):
+        with patch.object(service, "_process_identity", return_value=actual_identity) as inspect_owner:
             service._expire_recovery_probe_lock(conn, datetime.now(timezone.utc))
+        inspect_owner.assert_called_once_with(2147483647)
     # Simulate the worker starting after the route process died. It quarantines
     # the account and returns the task to review without issuing another POST.
     s.run()
@@ -168,7 +169,8 @@ def test_recovery_probe_crash_releases_lock_after_quarantine_without_repost(scen
     assert len([call for call in s.calls if call[0] == "POST"]) == 2
 
 
-def test_recovery_probe_inflight_is_not_reconciled_as_orphan(scenario):
+@pytest.mark.parametrize("separate_worker", [False, True], ids=["same-process", "cross-process"])
+def test_recovery_probe_inflight_is_not_reconciled_as_orphan(scenario, tmp_path, separate_worker):
     s = scenario
     s.configure(token=s.token)
     s.request()
@@ -182,18 +184,44 @@ def test_recovery_probe_inflight_is_not_reconciled_as_orphan(scenario):
     entered, finish = Event(), Event()
     def delayed_reply():
         entered.set()
-        assert finish.wait(5)
-        return mock_response(body={"ok": True})
+        assert finish.wait(35)
+        return mock_response(body={"ok": True, "job": {"id": "recovery-job", "status": "queued"}})
     s.responses.append(delayed_reply)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(s.probe_recovery)
         assert entered.wait(5)
         assert s.row()["ip_change_status"] == "SUBMITTING"
-        s.run()
-        assert s.row()["ip_change_status"] == "SUBMITTING"
-        finish.set()
+        try:
+            if separate_worker:
+                with closing(s.panel.db()) as conn:
+                    lock = conn.execute("SELECT value FROM settings WHERE key=?",
+                                        (service.RECOVERY_PROBE_LOCK,)).fetchone()
+                owner_pid, _, owner_identity, _ = lock[0].split("|", 3)
+                subprocess.run([sys.executable, "-c", """
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from staging_runtime import load_panel
+from app import ip_change_service
+
+owner_pid = int(sys.argv[2])
+assert owner_pid != os.getpid()
+owner_identity = ip_change_service._process_identity(owner_pid)
+assert owner_identity is not None and owner_identity == sys.argv[3]
+
+with patch('requests.sessions.Session.request', side_effect=AssertionError('unexpected HTTP')) as http:
+    ip_change_service._worker_cycle(load_panel(Path(sys.argv[1])))
+    http.assert_not_called()
+""", str(tmp_path), owner_pid, owner_identity], cwd=ROOT / "tests", check=True, timeout=30)
+            else:
+                s.run()
+            assert s.row()["ip_change_status"] == "SUBMITTING"
+        finally:
+            finish.set()
         assert future.result(timeout=5)[0]
-    assert s.row()["ip_change_status"] == "PROVIDER_REVIEW"
+    assert s.row()["ip_change_status"] == "POLLING"
+    assert s.row()["ip_change_provider_job_id"] == "recovery-job"
     assert not any("Tác vụ bị gián đoạn" in event["message"] for event in s.history())
     assert len([call for call in s.calls if call[0] == "POST"]) == 2
 

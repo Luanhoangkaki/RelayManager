@@ -1337,7 +1337,7 @@ def _reconcile(main, row, cfg, probe, now):
         return True
     if status in ("SUBMITTING", "SUBMITTED", "REBOOTING") or (status == "POLLING" and not job_id):
         # Claiming a recovery probe and checking for stale work are serialized
-        # under SQLite's writer lock. A route-thread POST remains SUBMITTING
+        # under SQLite's writer lock. A recovery POST in any process remains SUBMITTING
         # until its response is committed; the worker must not call it orphaned.
         with closing(main.db()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1348,14 +1348,17 @@ def _reconcile(main, row, cfg, probe, now):
                                  (row["id"], status, row["ip_change_idempotency_key"])).fetchone()
             if fresh is None:
                 return True
-            probe = conn.execute("SELECT value FROM settings WHERE key=?", (RECOVERY_PROBE_LOCK,)).fetchone()
-            if probe:
+            # The expiry check uses the recorded owner's PID and process identity.
+            # Honor the surviving lock, including when the owner cannot be inspected.
+            recovery_lock = conn.execute("SELECT value FROM settings WHERE key=?",
+                                         (RECOVERY_PROBE_LOCK,)).fetchone()
+            if recovery_lock:
                 try:
-                    lock_pid, lock_server, lock_identity, _created = probe[0].split("|", 3)
-                except ValueError:
+                    _, lock_server, _, _ = recovery_lock[0].split("|", 3)
+                    lock_server_id = int(lock_server)
+                except (AttributeError, TypeError, ValueError):
                     return True
-                if (lock_pid == str(os.getpid()) and lock_server == str(row["id"])
-                        and lock_identity == (_process_identity(os.getpid()) or "unknown")):
+                if lock_server_id == row["id"]:
                     return True
             _transition(conn, fresh, "PROVIDER_REVIEW",
                         "Tác vụ bị gián đoạn. Chờ đối soát với provider.", now,
