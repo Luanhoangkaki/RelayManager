@@ -82,6 +82,12 @@ class Scenario:
             reference = service.recovery_reference(self.panel, self.row(), hold)
         return service.approve_recovery(self.panel, self.id, reference, outcome)[0]
 
+    def probe_recovery(self):
+        with closing(self.panel.db()) as conn:
+            row = self.row()
+            reference = service.recovery_probe_reference(self.panel, row)
+        return service.start_recovery_probe(self.panel, self.id, reference)
+
     def history(self):
         return self.client.get(self.path + "/history").json["history"]
 
@@ -108,8 +114,74 @@ def scenario(tmp_path, monkeypatch):
     return case
 
 
-def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
+def test_admin_recovery_probe_409_holds_without_retry(scenario):
     s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(status=409, body={"error": {"code": "change_in_progress"}},
+                                     headers={"Retry-After": "720"}))
+    assert s.run() == "ACCOUNT_BUSY"
+    before = s.row()
+    reference = service.recovery_probe_reference(s.panel, before)
+    assert reference
+    assert not service.start_recovery_probe(s.panel, s.id, reference)[0]
+    assert len(s.calls) == 1
+    assert service._parse(s.row()["ip_change_retry_after"]) > datetime.now(timezone.utc)
+
+
+def test_admin_recovery_probe_accepts_only_target_job_and_keeps_other_vps_locked(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(status=409, body={"error": {"code": "change_in_progress"}}))
+    assert s.run() == "ACCOUNT_BUSY"
+    s.update("ip_change_retry_after=NULL,ip_change_last_request_at=?",
+             (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    # A separate unresolved provider task blocks this VPS's explicit probe.
+    with closing(s.panel.db()) as conn, conn:
+        other_id, _, other_token = seed_server(s.panel, name="other")
+        conn.execute("UPDATE servers SET ip_change_provider='lala.gg',ip_change_token_enc=?,"
+                     "ip_change_status='ACCOUNT_BUSY',ip_change_mode='auto_dns',"
+                     "ip_change_idempotency_key='other-key',ip_change_last_request_at=? WHERE id=?",
+                     (s.panel.encrypt_text(other_token), s.panel.utcnow(), other_id))
+    with closing(s.panel.db()) as conn:
+        reference = service.recovery_probe_reference(s.panel, s.row())
+    assert not service.start_recovery_probe(s.panel, s.id, reference)[0]
+    assert len(s.calls) == 1
+
+
+def test_admin_recovery_probe_missing_job_and_timeout_keep_lock(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(status=409, body={"error": {"code": "change_in_progress"}}))
+    assert s.run() == "ACCOUNT_BUSY"
+    # Prepare a review response that permits one explicit probe attempt.
+    s.update("ip_change_status='PROVIDER_REVIEW',ip_change_last_error='Outcome unclear',"
+             "ip_change_retry_after=NULL,ip_change_last_request_at=?",
+             (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    s.responses.append(mock_response(body={"ok": True}))  # No Job ID.
+    assert s.probe_recovery()[0]
+    assert s.row()["ip_change_status"] == "PROVIDER_REVIEW"
+    assert len(s.calls) == 2
+
+
+def test_admin_recovery_probe_valid_job_tracks_only_that_attempt(scenario):
+    s = scenario
+    s.configure(token=s.token)
+    s.request()
+    s.responses.append(mock_response(status=409, body={"error": {"code": "change_in_progress"}}))
+    assert s.run() == "ACCOUNT_BUSY"
+    s.update("ip_change_retry_after=NULL,ip_change_last_request_at=?",
+             (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
+    s.responses.append(mock_response(body={"ok": True, "job": {"id": "new-job", "status": "queued"}}))
+    assert s.probe_recovery()[0]
+    assert s.row()["ip_change_status"] == "POLLING"
+    assert s.row()["ip_change_provider_job_id"] == "new-job"
+    assert len(s.calls) == 2
+
+
+def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
     s.configure(token=s.token)
     assert s.request().status_code == 302
     assert s.row()["ip_change_status"] == "PENDING"

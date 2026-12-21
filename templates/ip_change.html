@@ -167,6 +167,14 @@
             <td colspan="9">
               <details class="ip-api-history">
                 <summary>Lịch sử đổi IPv4 · {{s.name}}</summary>
+                {% if s.recovery_probe_reference %}
+                <form method="post" class="ip-api-history-controls" action="{{url_for('ip_change_recovery_probe', server_id=s.id)}}">
+                  <input type="hidden" name="csrf_token" value="{{csrf}}">
+                  <input type="hidden" name="attempt" value="{{s.recovery_probe_reference}}">
+                  <input type="hidden" name="confirm_probe" value="yes">
+                  <button class="ip-api-button small danger" type="submit" onclick="return confirm('Chỉ gửi một POST thủ công tới provider cho VPS này. Nếu phản hồi không rõ, khóa vẫn được giữ. Tiếp tục?')">Admin xác nhận thử đối soát một lần</button>
+                </form>
+                {% endif %}
                 {% if s.recovery_reference %}
                 <form method="post" class="ip-api-history-controls" action="{{url_for('ip_change_recovery', server_id=s.id)}}">
                   <input type="hidden" name="csrf_token" value="{{csrf}}">

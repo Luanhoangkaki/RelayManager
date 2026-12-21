@@ -666,6 +666,53 @@ def _enqueue_auto(main, server_id):
         _queue(conn, row, mode, now)
 
 
+def recovery_probe_reference(main, row):
+    """Bind an admin-confirmed recovery POST to the current review state."""
+    if (row is None or row["ip_change_status"] not in REVIEW_STATES
+            or row["ip_change_provider_job_id"] or row["ip_change_provider"] not in PROVIDERS):
+        return ""
+    fields = (str(row["id"]), row["ip_change_status"], _key_owner(row),
+              row["ip_change_last_request_at"] or "", row["current_ip"] or "",
+              row["ip_change_provider"] or "", row["ip_change_token_enc"] or "",
+              row["ip_change_last_error"] or "", row["ip_change_retry_after"] or "")
+    payload = "\0".join(fields).encode()
+    return hmac.digest(main.SESSION_SECRET.encode(), b"ip-change-recovery-probe:v1\0" + payload,
+                       "sha256").hex()
+
+
+def start_recovery_probe(main, server_id, reference):
+    """Queue exactly one admin-confirmed manual POST for a Job-less review."""
+    with closing(main.db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
+        expected = recovery_probe_reference(main, row)
+        if not expected or not hmac.compare_digest(expected.encode(), (reference or "").encode()):
+            return False, "Tác vụ đã thay đổi hoặc không còn đủ điều kiện thử đối soát."
+        now = datetime.now(timezone.utc)
+        wait_until = request_wait_until(row)
+        if wait_until and now < wait_until:
+            return False, "Tác vụ vẫn đang trong cooldown hoặc Retry-After của provider."
+        token = _token(main, row, now)
+        if not token:
+            return False, "API Token không còn sử dụng được; tiếp tục giữ khóa."
+        if _token_conflict(main, conn, row, token):
+            return False, DUPLICATE_TOKEN_MESSAGE
+        if row["current_ip"] != row["ip_change_blocked_ip"]:
+            return False, "IPv4 hiện tại đã thay đổi; không gửi thử đối soát."
+        if _provider_busy(conn, except_id=server_id):
+            return False, "Tài khoản lala.gg còn tác vụ khác hoặc đang trong Retry-After."
+        conn.execute("DELETE FROM settings WHERE key GLOB ?",
+                     (LEGACY_REVIEW_PREFIX + f"{server_id}:*",))
+        _release_key(conn, row)
+        _queue(conn, row, "manual", now,
+               "Admin xác nhận thử một lượt mới để đối soát tác vụ thiếu Job ID.")
+    item = _claim(main, server_id)
+    if not item:
+        return False, "Không thể giữ lượt thử đối soát; không gửi POST."
+    _submit(main, *item)
+    return True, "Đã gửi đúng một lượt thử đối soát; kết quả không chắc chắn vẫn giữ khóa."
+
+
 def _claim(main, server_id):
     with closing(main.db()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")

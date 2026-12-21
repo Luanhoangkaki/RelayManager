@@ -8141,6 +8141,7 @@ def ip_change_page():
             task_reason=reason, task_summary=summary.strip(),
             request_problem=ip_change_service.request_problem(row, now, manual=True),
             recovery_reference=ip_change_service.recovery_reference(sys.modules[__name__], row, hold),
+            recovery_probe_reference=ip_change_service.recovery_probe_reference(sys.modules[__name__], row),
             account_busy=task == "ACCOUNT_BUSY",
             auto_used=used, auto_today=daily.get(row["id"], 0), auto_grant_expiries=grants,
             auto_locked_until=lock_until.isoformat() if locked else "",
@@ -8379,6 +8380,20 @@ def ip_change_request(server_id):
         if queued:
             ip_change_service.wake_worker(sys.modules[__name__], queued=True)
         flash(message)
+    return redirect(url_for("ip_change_page", server=server_id, _anchor=f"ip-vps-{server_id}"))
+
+
+@app.post("/servers/<int:server_id>/ip-change/recovery-probe")
+@login_required
+def ip_change_recovery_probe(server_id):
+    if (current_user.id != "admin" or not _ip_change_csrf_ok()
+            or request.form.get("confirm_probe") != "yes"):
+        abort(403)
+    queued, message = ip_change_service.start_recovery_probe(
+        sys.modules[__name__], server_id, request.form.get("attempt", ""))
+    if queued:
+        ip_change_service.wake_worker(sys.modules[__name__], queued=True)
+    flash(message)
     return redirect(url_for("ip_change_page", server=server_id, _anchor=f"ip-vps-{server_id}"))
 
 
