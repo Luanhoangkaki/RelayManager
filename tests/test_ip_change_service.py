@@ -400,6 +400,7 @@ def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
     {"ok": True, "job": {"id": "fixture / job", "status": "queued"}},
     {"ok": True, "job": "fixture / job"},
     {"ok": True, "job_id": "fixture / job"},
+    {"ok": True, "jobId": "fixture / job"},
 ])
 def test_202_saves_job_id_and_polls_by_get(scenario, reply):
     s = scenario

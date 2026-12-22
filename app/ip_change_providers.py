@@ -142,14 +142,14 @@ class ProviderResponse:
         if isinstance(status, str):
             label = status.strip().lower()
             if label in ("queued", "pending", "running", "processing", "in_progress",
-                         "completed", "succeeded", "success", "failed", "cancelled", "canceled"):
+                         "completed", "unchanged", "blocked", "succeeded", "success", "failed", "cancelled", "canceled"):
                 return label
         return None
 
     def status_for_job(self, job_id: str) -> Optional[str]:
         label = self.job_status
         if label:
-            for fields, key in ((self.body["job"], "id"), (self.body, "job_id")):
+            for fields, key in ((self.body["job"], "id"), (self.body, "job_id"), (self.body, "jobId")):
                 if key in fields:
                     value = fields[key]
                     if type(value) not in (int, str) or str(value).strip() != job_id:
@@ -280,14 +280,14 @@ def new_idempotency_key() -> str:
 
 
 def explicit_scalar_job_id(body: Any, *, nested: bool = True) -> Optional[str]:
-    """Read job.id or a legacy scalar job/job_id. Conflicting IDs are ambiguous."""
+    """Read job.id or a scalar job/job_id/jobId. Conflicting IDs are ambiguous."""
     if not isinstance(body, dict):
         return None
     job = body.get("job")
     if nested and isinstance(job, dict):
         job = job.get("id")
     ids = {
-        str(value).strip() for value in (job, body.get("job_id"))
+        str(value).strip() for value in (job, body.get("job_id"), body.get("jobId"))
         if type(value) in (str, int) and str(value).strip()
     }
     if len(ids) == 1:

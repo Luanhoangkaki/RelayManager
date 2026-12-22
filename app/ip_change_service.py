@@ -42,11 +42,17 @@ PROVIDER_STATES = (*IN_FLIGHT_STATES, *REVIEW_STATES)
 VERIFICATION_STATES = ("NEEDS_VERIFICATION", "RECOVERY_APPROVED", "VERIFIED_PENDING_DNS")
 RUNNING_STATES = tuple(state for state in ACTIVE_STATES if state not in VERIFICATION_STATES)
 PROVIDERS = ("lala.gg", "lala", "lala_lightsail")
-TERMINAL_JOB_LABELS = ("completed", "succeeded", "success", "failed", "cancelled", "canceled")
+FAILED_JOB_LABELS = ("unchanged", "failed", "cancelled", "canceled")
+TERMINAL_JOB_LABELS = ("completed", "blocked", "succeeded", "success", *FAILED_JOB_LABELS)
+JOB_TERMINAL_STATES = {
+    "completed": "NEEDS_VERIFICATION",
+    "succeeded": "NEEDS_VERIFICATION",
+    "success": "NEEDS_VERIFICATION",
+    "blocked": "NEW_IP_BLOCKED",
+    **dict.fromkeys(FAILED_JOB_LABELS, "FAILED"),
+}
 TERMINAL_JOB_HISTORY = {
-    ("FAILED" if label in ("failed", "cancelled", "canceled") else "NEEDS_VERIFICATION",
-     f"Trạng thái lala.gg: {label}.")
-    for label in TERMINAL_JOB_LABELS
+    (status, f"Trạng thái lala.gg: {label}.") for label, status in JOB_TERMINAL_STATES.items()
 } | {("POLLING", f"Đã nhận Job ID. Chờ kiểm tra và heartbeat. Trạng thái lala.gg: {label}.")
      for label in TERMINAL_JOB_LABELS}
 KEY_RESERVATION_PREFIX = "ip_change_key_v102:"
@@ -61,6 +67,7 @@ POST_STARTED_SUFFIX = ":post"
 UNSENT_PREFIX = "Chưa gửi được yêu cầu tới provider (không kết nối được)."
 LEGACY_REVIEW_MESSAGE = "VPS còn lượt đổi IPv4 cũ chưa đối soát."
 ACCOUNT_BUSY_MESSAGE = "lala.gg báo tài khoản đang đổi IP. Chờ đối soát tác vụ đó trước khi xử lý hàng đợi."
+BUSY_REJECTED_MESSAGE = "lala.gg đã từ chối lượt trước trước khi đổi IP (409 change_in_progress)."
 RECOVERY_OUTCOMES = {
     "finished": "Admin xác nhận provider đã kết thúc lượt cũ.",
     "not_accepted": "Admin xác nhận provider chưa tiếp nhận lượt cũ.",
@@ -254,6 +261,7 @@ def resume_legacy_job_polls(conn):
 def protect_legacy_retry(main, conn, row, now):
     if (row["ip_change_status"] != "RETRY_WAIT"
             or (row["ip_change_provider"] and row["ip_change_provider"] not in PROVIDERS)
+            or row["ip_change_last_error"] == BUSY_REJECTED_MESSAGE
             or str(row["ip_change_last_error"] or "").startswith(UNSENT_PREFIX)):
         return row
     _hold_auto(conn, row)
@@ -369,8 +377,9 @@ def request_problem(row, now, *, manual=False):
 
 def _queue(conn, row, mode, now, message="Đã xếp hàng yêu cầu đổi IPv4."):
     marks = ",".join("?" for _ in QUEUE_STATES)
-    count = conn.execute(f"""SELECT COUNT(*) FROM servers WHERE ip_change_status IN ({marks})
-        AND COALESCE(ip_change_provider,'') IN ('',?,?,?)""", (*QUEUE_STATES, *PROVIDERS)).fetchone()[0]
+    count = conn.execute(f"""SELECT COUNT(*) FROM servers WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?)
+        AND (ip_change_status IN ({marks}) OR (ip_change_status='PROVIDER_REVIEW'
+             AND COALESCE(ip_change_provider_job_id,'')<>''))""", (*PROVIDERS, *QUEUE_STATES)).fetchone()[0]
     if count >= QUEUE_LIMIT:
         return None
     key = new_idempotency_key()
@@ -394,7 +403,7 @@ def start_change(main, server_id):
             return False, "VPS không tồn tại."
         now = datetime.now(timezone.utc)
         row = protect_legacy_retry(main, conn, row, now)
-        if legacy_review_pending(conn, server_id):
+        if auto_hold(conn, server_id):
             return False, LEGACY_REVIEW_MESSAGE
         # BEGIN IMMEDIATE + re-read: two manual clicks, or a manual click racing
         # the worker, can never queue two changes for the same VPS.
@@ -926,15 +935,11 @@ def _provider_busy(conn, *, except_id=None, recovery_probe=False):
     if live or _legacy_job_needs_review(conn, except_id=except_id):
         return True
     if not recovery_probe:
-        reviews = conn.execute("""SELECT id,ip_change_status,ip_change_provider_job_id,ip_change_last_error
-            FROM servers WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?)
-              AND ip_change_status='PROVIDER_REVIEW' AND id IS NOT ?""",
-                               (*PROVIDERS, except_id)).fetchall()
-        # HTTP 409 pauses the account via _account_retry_pending. A Job-less
-        # conflict still blocks its VPS through request validation and its hold.
-        return any(not _local_review_error(row) and not (
-            not row["ip_change_provider_job_id"] and "HTTP 409" in (row["ip_change_last_error"] or ""))
-                   for row in reviews)
+        # A Job-less review keeps its VPS hold. Provider-enforced admission
+        # rejects any overlap while a Job whose ID was lost is still running.
+        return conn.execute("""SELECT 1 FROM servers WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?)
+            AND id IS NOT ? AND ip_change_status='PROVIDER_REVIEW'
+            AND COALESCE(ip_change_provider_job_id,'')<>'' LIMIT 1""", (*PROVIDERS, except_id)).fetchone() is not None
     # A recovery probe may pass old review rows that have no Job ID. It may not
     # pass an actual provider call, retry state, or any Job-bearing task.
     return conn.execute("""SELECT 1 FROM servers
@@ -942,6 +947,86 @@ def _provider_busy(conn, *, except_id=None, recovery_probe=False):
           AND id IS NOT ?
           AND ip_change_status IN ('PROVIDER_REVIEW','ACCOUNT_BUSY') AND ip_change_provider_job_id IS NOT NULL
         LIMIT 1""", (*PROVIDERS, except_id)).fetchone() is not None
+
+
+def _held_attempts(conn):
+    seen = set()
+    for server_id, hold in _auto_hold_rows(conn, "*"):
+        if hold["key"] in seen:
+            continue
+        seen.add(hold["key"])
+        row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
+        if row is None or (row["ip_change_provider"] and row["ip_change_provider"] not in PROVIDERS):
+            continue
+        current = (hold["value"] or "") == (row["ip_change_idempotency_key"] or "")
+        history = conn.execute("""SELECT status,message,provider_job_id,created_at FROM ip_change_history
+            WHERE server_id=? AND idempotency_key IS ? ORDER BY id DESC""", (row["id"], hold["value"])).fetchall()
+        yield row, hold, current, history
+
+
+def _confirmed_busy_rejection(message):
+    diagnostic = (message or "").partition("[Chẩn đoán: conflict, HTTP 409, ")[2]
+    return diagnostic.startswith(("provider_code=change_in_progress,", "change_in_progress]"))
+
+
+def _only_rejected_posts(history):
+    unresolved = False
+    for event in reversed(history):
+        status = event["status"]
+        message = event["message"] or ""
+        if status == "SUBMITTING":
+            if unresolved:
+                return False
+            unresolved = True
+        elif _confirmed_busy_rejection(message) or (
+                status == "POST_RETRY_WAIT" and "[Chẩn đoán: rate_limited, HTTP 429" in message):
+            unresolved = False
+        elif status in REVIEW_STATES:
+            return False
+    return not unresolved
+
+
+def _rejected_conflict_attempts(conn, now):
+    for row, hold, current, history in _held_attempts(conn):
+        if not hold["value"] or (current and (row["ip_change_status"] not in REVIEW_STATES
+                                             or row["ip_change_provider_job_id"])):
+            continue
+        event = next((item for item in history if item["status"] != "CONNECTIVITY_RECOVERED"), None)
+        if not event or event["status"] not in REVIEW_STATES or any(item["provider_job_id"] for item in history):
+            continue
+        # Only a recorded machine-readable provider rejection is proof. The
+        # generic/redacted v118 migration message cannot identify its cause.
+        # A final 409 rejects that POST only. Every earlier send on the same
+        # key also needs proof of rejection before we allow a new key.
+        if not _confirmed_busy_rejection(event["message"]) or not _only_rejected_posts(history):
+            continue
+        rejected_at = _parse(event["created_at"])
+        if not rejected_at or now < rejected_at + COOLDOWN:
+            continue
+        if current:
+            wait_until = request_wait_until(row)
+            if row["ip_change_last_error"] != event["message"] or (wait_until and now < wait_until):
+                continue
+        yield row, hold, current
+
+
+def recover_rejected_conflicts(main):
+    with closing(main.db()) as conn, conn:
+        if _provider_busy(conn) or next(_rejected_conflict_attempts(conn, datetime.now(timezone.utc)), None) is None:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        if _provider_busy(conn):
+            return
+        now = datetime.now(timezone.utc)
+        for row, hold, current in list(_rejected_conflict_attempts(conn, now)):
+            conn.execute("DELETE FROM settings WHERE key IN (?,?)",
+                         (hold["key"], LEGACY_REVIEW_PREFIX + hold["key"][len(AUTO_HOLD_PREFIX):]))
+            rejected = dict(row, ip_change_idempotency_key=hold["value"])
+            _release_key(conn, rejected)
+            if current:
+                _transition(conn, row, "RETRY_WAIT", BUSY_REJECTED_MESSAGE, now, error=True)
+            else:
+                _insert_history(conn, rejected, "RECOVERY_REVIEWED", BUSY_REJECTED_MESSAGE, now)
 
 
 def _recovery_approval_for_claim(conn, row, now):
@@ -971,6 +1056,17 @@ def _enqueue_auto(main, server_id):
             return
         now = datetime.now(timezone.utc)
         row = protect_legacy_retry(main, conn, row, now)
+        if row["ip_change_status"] == "RETRY_WAIT" and row["ip_change_last_error"] == BUSY_REJECTED_MESSAGE:
+            if row["current_ip"] != row["ip_change_blocked_ip"]:
+                _transition(conn, row, "CANCELLED", "IPv4 đã thay đổi trong thời gian chờ.", now)
+                return
+            if row["ip_change_mode"] == "manual":
+                recent = conn.execute("""SELECT COUNT(*) FROM ip_change_attempts
+                    WHERE server_id=? AND granted_at>? AND granted_at<=?""",
+                                      (server_id, (now - AUTO_INTERVAL).isoformat(), now.isoformat())).fetchone()[0]
+                if recent < AUTO_LIMIT and not auto_hold(conn, server_id) and not request_problem(row, now, manual=True):
+                    _queue(conn, row, "manual", now)
+                return
         recovering = row["ip_change_status"] == "RECOVERY_APPROVED"
         after = _recovery_approval_for_claim(conn, row, now) if recovering else None
         if recovering and after is None:
@@ -1019,6 +1115,13 @@ def start_recovery_probe(main, server_id, reference):
         expected = recovery_probe_reference(main, row)
         if not expected or not hmac.compare_digest(expected.encode(), (reference or "").encode()):
             return False, "Tác vụ đã thay đổi hoặc không còn đủ điều kiện thử đối soát."
+        history = conn.execute("""SELECT status,message,provider_job_id FROM ip_change_history
+            WHERE server_id=? AND idempotency_key IS ? ORDER BY id DESC""",
+                               (server_id, row["ip_change_idempotency_key"])).fetchall()
+        if (not _confirmed_busy_rejection(row["ip_change_last_error"]) or not history
+                or history[0]["message"] != row["ip_change_last_error"]
+                or any(event["provider_job_id"] for event in history) or not _only_rejected_posts(history)):
+            return False, LEGACY_REVIEW_MESSAGE
         if legacy_review_pending(conn, server_id):
             return False, LEGACY_REVIEW_MESSAGE
         if conn.execute("SELECT 1 FROM settings WHERE key GLOB ? AND key<>? LIMIT 1",
@@ -1075,7 +1178,7 @@ def _claim(main, server_id, recovery_probe=False):
                 conn, recovery_probe=recovery_probe, except_id=server_id if recovery_probe else None):
             return None
         now = datetime.now(timezone.utc)
-        if legacy_review_pending(conn, server_id):
+        if auto_hold(conn, server_id):
             _transition(conn, row, "CANCELLED", LEGACY_REVIEW_MESSAGE, now)
             return None
         if recovery_probe and row["ip_change_mode"] != "manual":
@@ -1149,7 +1252,7 @@ def _claim_post_retry(main, server_id, cfg, probe):
         reservation = conn.execute("SELECT value FROM settings WHERE key=?", (reservation_key,)).fetchone()
         if (not reservation or reservation[0] != owner + POST_STARTED_SUFFIX
                 or not wait_until
-                or legacy_review_pending(conn, server_id)
+                or auto_hold(conn, server_id)
                 or row["ip_change_seen_ip"] or row["current_ip"] != row["ip_change_blocked_ip"]
                 or _token_conflict(main, conn, row, token)
                 or request_problem(candidate, now, manual=True)
@@ -1183,7 +1286,7 @@ def _finish(main, row, expected, status, message, *, token_rejected=False, token
         fresh = conn.execute("""SELECT * FROM servers WHERE id=? AND ip_change_status=?
                                AND ip_change_idempotency_key IS ?""",
                              (row["id"], expected, row["ip_change_idempotency_key"])).fetchone()
-        if (fresh is not None and expected in ("POLLING", "NEEDS_VERIFICATION")
+        if (fresh is not None and expected in ("POLLING", "PROVIDER_REVIEW", "NEEDS_VERIFICATION")
                 and (fresh["ip_change_token_enc"] != row["ip_change_token_enc"]
                      or fresh["ip_change_provider"] != row["ip_change_provider"]
                      or fresh["ip_change_poll_after"] != row["ip_change_poll_after"])):
@@ -1200,9 +1303,10 @@ def _finish(main, row, expected, status, message, *, token_rejected=False, token
         if fresh is not None:
             if hold_auto:
                 _hold_auto(conn, fresh)
-            if clear_auto_hold and not conn.execute("SELECT 1 FROM settings WHERE key=?",
-                                                    (LEGACY_REVIEW_PREFIX + _key_owner(fresh),)).fetchone():
-                conn.execute("DELETE FROM settings WHERE key=?", (AUTO_HOLD_PREFIX + _key_owner(fresh),))
+            if clear_auto_hold:
+                owner = _key_owner(fresh)
+                conn.execute("DELETE FROM settings WHERE key IN (?,?)",
+                             (AUTO_HOLD_PREFIX + owner, LEGACY_REVIEW_PREFIX + owner))
             if ((token_rejected or token_verified)
                     and fresh["ip_change_token_enc"] == row["ip_change_token_enc"]
                     and fresh["ip_change_provider"] == row["ip_change_provider"]):
@@ -1238,7 +1342,7 @@ def _post_guard(main, row, token):
         reservation = conn.execute("SELECT value FROM settings WHERE key=?", (reservation_key,)).fetchone()
         if not reservation or reservation[0] != owner:
             return "", ""
-        if legacy_review_pending(conn, row["id"]):
+        if auto_hold(conn, row["id"]):
             return "CANCELLED", LEGACY_REVIEW_MESSAGE
         if (fresh["ip_change_token_enc"] != row["ip_change_token_enc"]
                 or fresh["ip_change_provider"] != row["ip_change_provider"]
@@ -1318,8 +1422,6 @@ def _submit(main, row, token):
     if response.retry_after:
         poll_after = (datetime.now(timezone.utc) + timedelta(seconds=response.retry_after)).isoformat()
     if job_id and token not in job_id:
-        if _finish_terminal(main, row, "SUBMITTING", job_id, response):
-            return True
         message = "Đã nhận Job ID. Chờ kiểm tra và heartbeat."
         if response.job_status:
             message += f" Trạng thái lala.gg: {response.job_status}."
@@ -1339,10 +1441,10 @@ def _finish_terminal(main, row, expected, job_id, response):
     label = response.status_for_job(job_id)
     if label not in TERMINAL_JOB_LABELS:
         return False
-    failed = label in ("failed", "cancelled", "canceled")
-    _finish(main, row, expected, "FAILED" if failed else "NEEDS_VERIFICATION",
-            f"Trạng thái lala.gg: {label}.", job_id=job_id, token_verified=True, error=failed,
-            hold_auto=failed, clear_auto_hold=not failed,
+    status = JOB_TERMINAL_STATES[label]
+    _finish(main, row, expected, status,
+            f"Trạng thái lala.gg: {label}.", job_id=job_id, token_verified=True, error=status != "NEEDS_VERIFICATION",
+            clear_auto_hold=True,
             provider_retry_after=response.retry_after,
             retry_at=(datetime.now(timezone.utc) + timedelta(seconds=response.retry_after)).isoformat()
             if response.retry_after is not None else None)
@@ -1358,7 +1460,7 @@ def _poll_one(main, row):
     token = _token(main, row, datetime.now(timezone.utc))
     if not token:
         _finish(main, row, expected, "PROVIDER_REVIEW",
-                "API Token đã hết hạn hoặc không sử dụng được. Chờ đối soát với provider.", job_id=job_id, error=True)
+                "API Token không sử dụng được để đọc Job cũ.", job_id=job_id, error=True, hold_auto=True)
         return
     if not row["ip_change_token_verified_at"]:
         # Replacing the Token clears this marker. Normally the key lock in
@@ -1367,21 +1469,20 @@ def _poll_one(main, row):
         # reply to that query pass or fail the new key (the provider gives no
         # identifier tying a key to a VPS or job).
         _finish(main, row, expected, "PROVIDER_REVIEW",
-                "API Token đã đổi khi tác vụ đang chạy. Không dùng Token mới để hỏi Job cũ. Chờ đối soát với provider.",
-                job_id=job_id, error=True)
+                "API Token không khớp với lượt cũ.", job_id=job_id, error=True, hold_auto=True)
         return
     try:
         response = LalaLightsailProvider().get_job(token, job_id)
     except ProviderError as exc:
-        if exc.kind in ("timeout", "network", "rate_limited", "temporary", "conflict"):
+        if exc.kind in ("timeout", "network", "rate_limited", "temporary", "conflict") or exc.status_code == 404:
             account_delay = exc.retry_after
-            if exc.kind == "conflict":
+            if exc.kind in ("conflict", "rate_limited"):
                 account_delay = max(exc.retry_after or 0, int(COOLDOWN.total_seconds()))
             _finish_poll(main, row, "Chưa đọc được kết quả GET. Sẽ kiểm tra lại.",
                          retry_after=account_delay, error=True)
             return
-        message = ("Provider từ chối API Token. Chờ đối soát với provider." if exc.kind == "invalid_token"
-                   else "Provider từ chối truy vấn Job. Chờ đối soát với provider.")
+        message = ("Provider từ chối API Token của Job cũ." if exc.kind == "invalid_token"
+                   else "Provider từ chối truy vấn Job cũ.")
         _finish(main, row, expected, "PROVIDER_REVIEW", message, job_id=job_id, error=True,
                 provider_retry_after=exc.retry_after,
                 token_rejected=exc.kind == "invalid_token", hold_auto=True,
@@ -1399,7 +1500,9 @@ def _poll_one(main, row):
 def _finish_poll(main, row, message, *, retry_after=None, error=False):
     now = datetime.now(timezone.utc)
     delay = COOLDOWN if error else POLL_INTERVAL
-    _finish(main, row, "POLLING", "POLLING", message,
+    # A failed lookup does not end the accepted Job or release its account gate.
+    expected = row["ip_change_status"]
+    _finish(main, row, expected, expected, message,
             provider_retry_after=retry_after,
             job_id=row["ip_change_provider_job_id"], token_verified=not error,
             poll_at=(now + delay).isoformat(),
@@ -1603,6 +1706,7 @@ def record_heartbeat(conn, server_id, current_ip):
 
 def _worker_cycle(main):
     recover_proven_legacy(main)
+    recover_rejected_conflicts(main)
     now = datetime.now(timezone.utc)
     cfg = main.load_settings()
     probe = main.ip_change_mainland_probe()
@@ -1616,6 +1720,8 @@ def _worker_cycle(main):
             WHERE ip_change_status IN ('SUBMITTING','SUBMITTED','POLLING',
                                       'REBOOTING','NEEDS_VERIFICATION','RECOVERY_APPROVED','VERIFIED_PENDING_DNS',
                                       'POST_RETRY_WAIT')
+               OR (ip_change_status='RETRY_WAIT' AND ip_change_mode='manual' AND ip_change_last_error=?)
+               OR (ip_change_status='PROVIDER_REVIEW' AND ip_change_provider_job_id<>'' AND ip_change_poll_after IS NOT NULL)
                OR (ip_change_auto_enabled=1 AND ip_change_provider<>'' AND status='ONLINE' AND EXISTS (
                    SELECT 1 FROM ip_change_mainland_evidence e WHERE e.server_id=servers.id
                      AND e.tested_ip=servers.current_ip AND e.result='BLOCKED'
@@ -1626,7 +1732,7 @@ def _worker_cycle(main):
                        OR (china_outbound_status='BLOCKED' AND ip_change_outbound_ip=current_ip
                            AND china_outbound_last_check>=?)
                    ))
-            ORDER BY ip_change_last_request_at, id""", (probe[2] if probe else None,
+            ORDER BY ip_change_last_request_at, id""", (BUSY_REJECTED_MESSAGE, probe[2] if probe else None,
                                                       (now - PROBE_MAX_AGE).isoformat(),
                                                       cutoff,
                                                       cutoff)).fetchall()
@@ -1636,7 +1742,7 @@ def _worker_cycle(main):
         status = row["ip_change_status"]
         if status in OBSERVABLE_STATES and _reconcile(main, row, cfg, probe, now):
             continue
-        if status == "POLLING":
+        if status == "POLLING" or (status == "PROVIDER_REVIEW" and row["ip_change_poll_after"]):
             deadlines = map(_parse, (row["ip_change_retry_after"], row["ip_change_poll_after"]))
             if all(not deadline or now >= deadline for deadline in deadlines):
                 _poll_one(main, row)
