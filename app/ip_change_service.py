@@ -742,9 +742,27 @@ def _expire_recovery_probe_lock(conn, now):
 
 
 def _account_retry_pending(conn):
+    now = datetime.now(timezone.utc)
     stored = conn.execute("SELECT value FROM settings WHERE key=?", (ACCOUNT_RETRY_AFTER,)).fetchone()
     deadline = _parse(stored[0]) if stored else None
-    return deadline is not None and datetime.now(timezone.utc) < deadline
+    if deadline is not None and now < deadline:
+        return True
+    # Tagged v126 stored some 409s as PROVIDER_REVIEW without an account deadline.
+    # Use the response timestamp for that attempt, falling back to the POST time.
+    rows = conn.execute("""SELECT s.ip_change_retry_after,s.ip_change_last_request_at,
+        (SELECT h.created_at FROM ip_change_history h
+         WHERE h.server_id=s.id AND h.idempotency_key IS s.ip_change_idempotency_key
+           AND h.status IN ('PROVIDER_REVIEW','ACCOUNT_BUSY') AND h.message LIKE '%HTTP 409%'
+         ORDER BY h.id DESC LIMIT 1) AS conflict_at
+        FROM servers s WHERE COALESCE(s.ip_change_provider,'') IN ('',?,?,?)
+        AND (s.ip_change_status='ACCOUNT_BUSY' OR (s.ip_change_status='PROVIDER_REVIEW'
+             AND s.ip_change_last_error LIKE '%HTTP 409%'))""", PROVIDERS)
+    for row in rows:
+        retry_after = _parse(row["ip_change_retry_after"])
+        conflict_at = _parse(row["conflict_at"]) or _parse(row["ip_change_last_request_at"])
+        if (retry_after and now < retry_after) or (conflict_at and now < conflict_at + COOLDOWN):
+            return True
+    return False
 
 
 def _local_review_error(row):
@@ -901,7 +919,7 @@ def _provider_busy(conn, *, except_id=None, recovery_probe=False):
             return True
     if _account_retry_pending(conn):
         return True
-    states = (*IN_FLIGHT_STATES, "ACCOUNT_BUSY") if not recovery_probe else QUEUE_STATES
+    states = IN_FLIGHT_STATES if not recovery_probe else QUEUE_STATES
     marks = ",".join("?" for _ in states)
     live = conn.execute(f"""SELECT 1 FROM servers WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?)
         AND id IS NOT ? AND ip_change_status IN ({marks}) LIMIT 1""", (*PROVIDERS, except_id, *states)).fetchone()
@@ -912,7 +930,11 @@ def _provider_busy(conn, *, except_id=None, recovery_probe=False):
             FROM servers WHERE COALESCE(ip_change_provider,'') IN ('',?,?,?)
               AND ip_change_status='PROVIDER_REVIEW' AND id IS NOT ?""",
                                (*PROVIDERS, except_id)).fetchall()
-        return any(not _local_review_error(row) for row in reviews)
+        # HTTP 409 pauses the account via _account_retry_pending. A Job-less
+        # conflict still blocks its VPS through request validation and its hold.
+        return any(not _local_review_error(row) and not (
+            not row["ip_change_provider_job_id"] and "HTTP 409" in (row["ip_change_last_error"] or ""))
+                   for row in reviews)
     # A recovery probe may pass old review rows that have no Job ID. It may not
     # pass an actual provider call, retry state, or any Job-bearing task.
     return conn.execute("""SELECT 1 FROM servers
@@ -1276,12 +1298,15 @@ def _submit(main, row, token):
         if status == "ACCOUNT_BUSY":
             base = ACCOUNT_BUSY_MESSAGE
         message = f"{base} [Chẩn đoán: {exc.diagnostic()}]"
+        account_delay = exc.retry_after
+        if exc.kind == "conflict":
+            account_delay = max(exc.retry_after or 0, int(COOLDOWN.total_seconds()))
         _finish(main, row, "SUBMITTING", status, message, error=True,
-                provider_retry_after=exc.retry_after,
+                provider_retry_after=account_delay,
                 hold_auto=status in REVIEW_STATES or (replay and status == "INVALID_TOKEN"),
                 token_rejected=exc.kind == "invalid_token",
                 retry_at=(_retry_at(exc.retry_after) if status in ("POST_RETRY_WAIT", "RETRY_WAIT")
-                          or exc.kind == "rate_limited" or exc.retry_after is not None else None))
+                          or exc.kind in ("conflict", "rate_limited") or exc.retry_after is not None else None))
         return True
     except Exception:
         _finish(main, row, "SUBMITTING", "PROVIDER_REVIEW",
@@ -1349,8 +1374,11 @@ def _poll_one(main, row):
         response = LalaLightsailProvider().get_job(token, job_id)
     except ProviderError as exc:
         if exc.kind in ("timeout", "network", "rate_limited", "temporary", "conflict"):
+            account_delay = exc.retry_after
+            if exc.kind == "conflict":
+                account_delay = max(exc.retry_after or 0, int(COOLDOWN.total_seconds()))
             _finish_poll(main, row, "Chưa đọc được kết quả GET. Sẽ kiểm tra lại.",
-                         retry_after=exc.retry_after, error=True)
+                         retry_after=account_delay, error=True)
             return
         message = ("Provider từ chối API Token. Chờ đối soát với provider." if exc.kind == "invalid_token"
                    else "Provider từ chối truy vấn Job. Chờ đối soát với provider.")

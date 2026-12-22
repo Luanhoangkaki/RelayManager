@@ -515,13 +515,98 @@ def test_uncertain_post_blocks_account_until_review(queue, error, state):
     assert row(panel, 1)["ip_change_provider_job_id"] is None
     assert not service.start_change(panel, 1)[0]
     assert service.key_change_problem(row(panel, 1), datetime.now(timezone.utc))
-    if state == "ACCOUNT_BUSY":
-        assert not review(panel, 1, "not_accepted")
     assert http.call_count == 1
-    assert review(panel, 1, "finished")
+    if getattr(error, "status_code", None) == 409:
+        expired = "2000-01-01T00:00:00+00:00"
+        with closing(panel.db()) as conn, conn:
+            deadline = conn.execute("SELECT value FROM settings WHERE key=?", (service.ACCOUNT_RETRY_AFTER,)).fetchone()
+            assert deadline and service._parse(deadline[0]) > datetime.now(timezone.utc)
+            conn.execute("UPDATE settings SET value=? WHERE key=?", (expired, service.ACCOUNT_RETRY_AFTER))
+            conn.execute("UPDATE ip_change_history SET created_at=? WHERE server_id=1 AND status=?",
+                         (expired, state))
+        change(panel, 1, ip_change_retry_after=expired)
+    else:
+        assert review(panel, 1, "finished")
     service._worker_cycle(panel)
     assert row(panel, 2)["ip_change_status"] == "POLLING"
     assert http.call_count == 2
+
+
+@pytest.mark.parametrize("retry_seconds", [None, 720])
+def test_v126_production_five_pending_resume_after_vps16_http409(queue, monkeypatch, retry_seconds):
+    panel, http = queue
+    start = datetime.now(timezone.utc)
+    clock = start
+
+    class WorkerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(service, "datetime", WorkerClock)
+    monkeypatch.setattr(panel, "utcnow", lambda: clock.isoformat())
+    pending = (9, 40, 61, 14, 60)
+    conflict_at = start - timedelta(minutes=1)
+    last_request = start - timedelta(minutes=6)
+    deadline = conflict_at + timedelta(seconds=retry_seconds or 300)
+    conflict = "Chưa rõ kết quả POST. [Chẩn đoán: conflict, HTTP 409]"
+    cycle = row(panel, 1)["traffic_month_key"]
+    with closing(panel.db()) as conn, conn:
+        for sid in (16, *pending):
+            conn.execute("""INSERT INTO servers (id,server_uuid,name,current_ip,status,last_seen,created_at,updated_at,
+                group_name,dns_family,china_check_enabled,ip_change_provider,ip_change_token_enc,
+                agent_token_hash,traffic_updated_at,traffic_last_raw_bytes,traffic_month_key)
+                VALUES (?,?,?,?,'ONLINE',?,?,?,'Default','A',1,'lala.gg',?,'agent',?,0,?)""",
+                         (sid, str(sid), str(sid), f"192.0.2.{sid}", start.isoformat(), start.isoformat(),
+                          start.isoformat(), panel.encrypt_text(f"token-{sid}"), start.isoformat(), cycle))
+        conn.execute("""UPDATE servers SET ip_change_status='PROVIDER_REVIEW',ip_change_last_error=?,
+            ip_change_idempotency_key='uncertain-16',ip_change_last_request_at=?,ip_change_retry_after=?
+            WHERE id=16""", (conflict, last_request.isoformat(), deadline.isoformat() if retry_seconds else None))
+        server = conn.execute("SELECT * FROM servers WHERE id=16").fetchone()
+        service._hold_auto(conn, server)
+        service._insert_history(conn, server, "PROVIDER_REVIEW", conflict, conflict_at)
+        for sid in pending:
+            server = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
+            assert service._queue(conn, server, "auto_dns", last_request)
+        assert not service._queue(conn, row(panel, 1), "manual", start)
+        assert not conn.execute("SELECT 1 FROM settings WHERE key GLOB ?", (service.LEGACY_REVIEW_PREFIX + "*",)).fetchone()
+
+    assert row(panel, 16)["ip_change_provider_job_id"] is None
+    for sid in pending:
+        enable_auto(panel, sid)
+    service._worker_cycle(panel)
+    http.assert_not_called()
+    clock = deadline - timedelta(seconds=1)
+    service._worker_cycle(panel)
+    http.assert_not_called()
+    assert all(row(panel, sid)["ip_change_status"] == "PENDING" for sid in pending)
+
+    clock = deadline
+    for sid in pending:
+        change(panel, sid, last_seen=clock.isoformat(), traffic_updated_at=clock.isoformat())
+        enable_auto(panel, sid)
+    # The actual China Check acceptance window can be shorter than the 409 delay.
+    # Refresh eligibility through the same keyed data read by the Auto worker.
+    http.side_effect = [response for sid in pending
+                        for response in (reply("queued", job=f"job-{sid}"), reply("completed", job=f"job-{sid}"))]
+    service._worker_cycle(panel)
+    for sid in pending:
+        assert row(panel, sid)["ip_change_status"] == "POLLING"
+        due(panel, sid)
+        assert row(panel, sid)["ip_change_status"] == "NEEDS_VERIFICATION"
+
+    calls = http.call_args_list
+    assert [call.args[0] for call in calls] == ["POST", "GET"] * 5
+    assert [call.kwargs["headers"]["Authorization"] for call in calls[::2]] == [
+        f"Bearer token-{sid}" for sid in pending]
+    assert len({call.kwargs["headers"]["Idempotency-Key"] for call in calls[::2]}) == 5
+    assert row(panel, 16)["ip_change_status"] == "PROVIDER_REVIEW"
+    assert row(panel, 16)["ip_change_idempotency_key"] == "uncertain-16"
+    assert not service.start_change(panel, 16)[0]
+    with closing(panel.db()) as conn:
+        assert not service._provider_busy(conn)
+        assert service.auto_hold(conn, 16)
+        assert {r[0] for r in conn.execute("SELECT server_id FROM ip_change_attempts")} == set(pending)
 
 
 def test_migrates_multiple_old_jobs_and_keeps_historical_hold(queue):
@@ -564,20 +649,43 @@ def test_concurrent_claim_and_duplicate_submit(queue):
         assert conn.execute("SELECT COUNT(*) FROM ip_change_attempts").fetchone()[0] == 1
 
 
-def test_legacy_conflict_job_is_never_polled_as_the_submitted_job(queue):
+def test_legacy_conflict_job_is_never_polled_as_the_submitted_job(queue, monkeypatch):
     panel, http = queue
+    start = datetime.now(timezone.utc)
+    clock = start
+
+    class WorkerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(service, "datetime", WorkerClock)
     change(panel, 1, ip_change_status="POLLING", ip_change_provider_job_id="other-job",
            ip_change_token_verified_at=panel.utcnow(), ip_change_idempotency_key="old")
     with closing(panel.db()) as conn, conn:
         conn.execute("DELETE FROM settings WHERE key='ip_change_lala_queue_v119'")
         service._insert_history(conn, row(panel, 1), "POLLING", "[Chẩn đoán: conflict, HTTP 409, provider_code=redacted]",
-                                datetime.now(timezone.utc), job_id="other-job")
+                                start - timedelta(days=1), job_id="other-job")
     panel.ensure_schema()
     assert service.start_change(panel, 2)[0]
+    http.side_effect = [reply("queued", job="unrelated")]
     service._worker_cycle(panel)
     assert row(panel, 1)["ip_change_status"] == "ACCOUNT_BUSY"
     assert not review(panel, 1, "not_accepted")
     http.assert_not_called()
+    assert row(panel, 2)["ip_change_status"] == "PENDING"
+
+    clock = start + service.COOLDOWN - timedelta(seconds=1)
+    service._worker_cycle(panel)
+    http.assert_not_called()
+    assert row(panel, 2)["ip_change_status"] == "PENDING"
+
+    clock = start + service.COOLDOWN
+    service._worker_cycle(panel)
+    assert [call.args[0] for call in http.call_args_list] == ["POST"]
+    assert row(panel, 2)["ip_change_provider_job_id"] == "unrelated"
+    assert http.call_args.kwargs["headers"]["Authorization"] == "Bearer token-2"
+    assert row(panel, 1)["ip_change_status"] == "ACCOUNT_BUSY"
 
 
 def test_sixth_auto_grant_and_account_retry_after(queue):

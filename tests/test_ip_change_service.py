@@ -126,6 +126,8 @@ def test_recovery_probe_crash_releases_lock_after_quarantine_without_repost(scen
     with closing(s.panel.db()) as conn, conn:
         conn.execute("UPDATE settings SET value=? WHERE key=?",
                      ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+        conn.execute("UPDATE ip_change_history SET created_at=? WHERE server_id=? AND status='ACCOUNT_BUSY'",
+                     ((datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat(), s.id))
 
     entered, finish = Event(), Event()
     def delayed_reply():
@@ -181,6 +183,8 @@ def test_recovery_probe_inflight_is_not_reconciled_as_orphan(scenario, tmp_path,
     with closing(s.panel.db()) as conn, conn:
         conn.execute("UPDATE settings SET value=? WHERE key=?",
                      ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+        conn.execute("UPDATE ip_change_history SET created_at=? WHERE server_id=? AND status='ACCOUNT_BUSY'",
+                     ((datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat(), s.id))
     entered, finish = Event(), Event()
     def delayed_reply():
         entered.set()
@@ -252,6 +256,8 @@ def test_admin_recovery_probe_accepts_only_target_job_and_keeps_other_vps_locked
     with closing(s.panel.db()) as conn, conn:
         conn.execute("UPDATE settings SET value=? WHERE key=?",
                      ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+        conn.execute("UPDATE ip_change_history SET created_at=? WHERE server_id=? AND status='ACCOUNT_BUSY'",
+                     ((datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat(), s.id))
     # A Job-bearing provider task elsewhere must still block the probe.
     with closing(s.panel.db()) as conn, conn:
         other_id, _, other_token = seed_server(s.panel, name="other")
@@ -277,6 +283,8 @@ def test_admin_recovery_probe_missing_job_keeps_lock_and_cannot_repeat(scenario)
     with closing(s.panel.db()) as conn, conn:
         conn.execute("UPDATE settings SET value=? WHERE key=?",
                      ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+        conn.execute("UPDATE ip_change_history SET created_at=? WHERE server_id=? AND status='ACCOUNT_BUSY'",
+                     ((datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat(), s.id))
     s.responses.append(mock_response(body={"ok": True}))  # No Job ID.
     assert s.probe_recovery()[0]
     assert s.row()["ip_change_status"] == "PROVIDER_REVIEW"
@@ -297,6 +305,8 @@ def test_admin_recovery_probe_valid_job_tracks_only_that_attempt(scenario):
     with closing(s.panel.db()) as conn, conn:
         conn.execute("UPDATE settings SET value=? WHERE key=?",
                      ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+        conn.execute("UPDATE ip_change_history SET created_at=? WHERE server_id=? AND status='ACCOUNT_BUSY'",
+                     ((datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat(), s.id))
     s.responses.append(mock_response(body={"ok": True, "job": {"id": "new-job", "status": "queued"}}))
     assert s.probe_recovery()[0]
     assert s.row()["ip_change_status"] == "POLLING"
@@ -330,6 +340,8 @@ def test_fourteen_jobless_reviews_allow_exactly_one_probe(scenario):
     with closing(s.panel.db()) as conn, conn:
         conn.execute("UPDATE settings SET value=? WHERE key=?",
                      ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), service.ACCOUNT_RETRY_AFTER))
+        conn.execute("UPDATE ip_change_history SET created_at=? WHERE server_id=? AND status='ACCOUNT_BUSY'",
+                     ((datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat(), s.id))
     with closing(s.panel.db()) as conn:
         reference = service.recovery_probe_reference(s.panel, s.row())
     s.responses.append(mock_response(body={"ok": True, "job": {"id": "probe-job", "status": "queued"}}))
