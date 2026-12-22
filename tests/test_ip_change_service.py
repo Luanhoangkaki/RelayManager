@@ -266,15 +266,13 @@ def test_admin_recovery_probe_accepts_only_target_job_and_keeps_other_vps_locked
     assert len(s.calls) == 1
 
 
-def test_admin_recovery_probe_missing_job_and_timeout_keep_lock(scenario):
+def test_admin_recovery_probe_missing_job_keeps_lock_and_cannot_repeat(scenario):
     s = scenario
     s.configure(token=s.token)
     s.request()
     s.responses.append(mock_response(status=409, body={"error": {"code": "change_in_progress"}}))
     assert s.run() == "ACCOUNT_BUSY"
-    # Prepare a review response that permits one explicit probe attempt.
-    s.update("ip_change_status='PROVIDER_REVIEW',ip_change_last_error='Outcome unclear',"
-             "ip_change_retry_after=NULL,ip_change_last_request_at=?",
+    s.update("ip_change_retry_after=NULL,ip_change_last_request_at=?",
              (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat())
     with closing(s.panel.db()) as conn, conn:
         conn.execute("UPDATE settings SET value=? WHERE key=?",
@@ -282,6 +280,9 @@ def test_admin_recovery_probe_missing_job_and_timeout_keep_lock(scenario):
     s.responses.append(mock_response(body={"ok": True}))  # No Job ID.
     assert s.probe_recovery()[0]
     assert s.row()["ip_change_status"] == "PROVIDER_REVIEW"
+    assert len(s.calls) == 2
+    assert not service.recovery_probe_reference(s.panel, s.row())
+    assert not s.probe_recovery()[0]
     assert len(s.calls) == 2
 
 
@@ -350,6 +351,7 @@ def test_fourteen_jobless_reviews_allow_exactly_one_probe(scenario):
 
 
 def test_scalar_pending_until_heartbeat_and_connectivity(scenario):
+    s = scenario
     s.configure(token=s.token)
     assert s.request().status_code == 302
     assert s.row()["ip_change_status"] == "PENDING"
@@ -875,7 +877,8 @@ def test_package_migration_and_updater_rollback(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "wake_worker", lambda *a, **kw: None)
     old = tmp_path / "installed"
     production = ("VERSION", "app", "updater", "templates", "static", "requirements.txt")
-    baseline_version, candidate_version = "v8.9.9.118", "v8.9.9.119"
+    baseline_version = "v8.9.9.118"
+    candidate_version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     baseline_archive = tmp_path / "baseline.tar"
     subprocess.run(["git", "archive", "-o", str(baseline_archive), baseline_version, *production],
                    cwd=ROOT, check=True)

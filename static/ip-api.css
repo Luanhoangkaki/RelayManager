@@ -120,6 +120,11 @@ body.dark .ip-api-kpi[data-tone="cyan"] { --tile: #103f50; --tile-ink: #a0e9ff; 
   box-shadow: var(--ip-glow);
 }
 .ip-api-controls { display: grid; gap: 11px; padding: 13px; }
+#ip-legacy-recovery summary { cursor: pointer; font-weight: 650; }
+#ip-legacy-recovery form { margin-top: 10px; }
+.ip-api-legacy-table { width: 100%; border-collapse: collapse; margin-top: 8px; text-align: left; }
+.ip-api-legacy-table th, .ip-api-legacy-table td { padding: 7px 10px; }
+.ip-api-legacy-table td:first-child { width: 1%; }
 .ip-api-toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
 .ip-api-toolbar .refresh { margin-left: auto; }
 .ip-api-button, .ip-api-icon-button {

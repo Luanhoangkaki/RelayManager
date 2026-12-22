@@ -52,6 +52,51 @@
     {% endfor %}
   </div>
 
+  {% if legacy_recovery %}
+  <details id="ip-legacy-recovery" class="ip-api-controls" open>
+    <summary>Khôi phục Auto IP · {{legacy_recovery|length}} lượt cũ thiếu Job ID</summary>
+    <form method="post" action="{{url_for('ip_change_legacy_recovery')}}">
+      <input type="hidden" name="csrf_token" value="{{csrf}}">
+      <div class="ip-api-toolbar">
+        <button type="submit" class="ip-api-button small" name="action" value="check" formnovalidate>Kiểm tra bằng chứng trong lịch sử</button>
+      </div>
+      <div class="ip-api-table-wrap">
+        <table class="ip-api-legacy-table">
+          <thead><tr><th scope="col">Chọn</th><th scope="col">VPS / IPv4</th><th scope="col">Lượt đổi</th><th scope="col">Căn cứ phục hồi</th></tr></thead>
+          <tbody>
+            {% for item in legacy_recovery %}
+            <tr>
+              <td>{% if item.reference and not item.proven %}
+                <input type="checkbox" name="attempt" value="{{item.reference}}" aria-label="Chọn lượt {{item.activity_at}} của VPS {{item.name or item.server_id}}">
+              {% endif %}</td>
+              <th scope="row"><a href="#ip-vps-{{item.server_id}}">{{item.name or ('VPS #' ~ item.server_id)}}</a> · {{item.ip or 'Chưa có IPv4'}}</th>
+              <td>{{'Lượt hiện tại' if item.current else 'Lượt trước'}}{% if item.activity_at %} · <time datetime="{{item.activity_at}}">{{item.activity_at[:19]|replace('T', ' ')}} UTC</time>{% endif %}</td>
+              <td>
+                {% if item.proven %}Có bằng chứng kết thúc
+                {% elif not item.reference %}Đang xử lý · {{task_labels.get(item.status, item.status)}}
+                {% elif item.current and item.status == 'ACCOUNT_BUSY' %}Tài khoản bận · cần xác nhận đã kết thúc
+                {% else %}Cần xác nhận từ provider
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="ip-api-history-controls">
+        <label>Kết quả đã xác minh cho các lượt đã chọn
+          <select name="provider_outcome" required>
+            <option value="">Chọn kết quả từ provider</option>
+            <option value="finished">Đã kết thúc</option>
+            <option value="not_accepted">Chưa tiếp nhận</option>
+          </select>
+        </label>
+        <button type="submit" class="ip-api-button small primary" name="action" value="confirm">Xác nhận các lượt đã chọn</button>
+      </div>
+    </form>
+  </details>
+  {% endif %}
+
   <section class="ip-api-controls" aria-label="Nhập và lọc API Token">
     <div class="ip-api-toolbar">
       <button type="button" class="ip-api-button primary" data-assign="single" {% if not ip_servers %}disabled{% endif %}>{{icon('plus')}} Thêm API Token</button>

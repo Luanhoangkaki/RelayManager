@@ -132,7 +132,264 @@ def test_31_legacy_holds_release_account_after_provider_completion(queue):
         assert service.auto_hold(conn, 5)
 
 
-@pytest.mark.parametrize("evidence", ["china_ok", "running", "other_attempt", "legacy_conflict"])
+@pytest.mark.parametrize("proven_count", [0, 2])
+def test_production_bulk_recovery_31_markers_seven_held_blocked(queue, monkeypatch, proven_count):
+    panel, http = queue
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(days=3)).isoformat()
+    statuses = ["VERIFIED"] * 16 + ["NEW_IP_BLOCKED"] * 8 + ["NEEDS_VERIFICATION"] * 7
+    blocked = range(28, 35)
+    source = row(panel, 1)
+    monkeypatch.setattr(service, "wake_worker", Mock())
+    with closing(panel.db()) as conn, conn:
+        for sid, status in enumerate(statuses, start=4):
+            ip = f"192.0.2.{sid}"
+            conn.execute("""INSERT INTO servers (id,server_uuid,name,current_ip,status,last_seen,created_at,updated_at,
+                group_name,dns_family,china_check_enabled,ip_change_provider,ip_change_token_enc,
+                agent_token_hash,traffic_updated_at,traffic_last_raw_bytes,traffic_month_key,
+                ip_change_status,ip_change_idempotency_key,ip_change_provider_job_id,ip_change_last_request_at,
+                ip_change_blocked_ip,ip_change_mode)
+                VALUES (?,?,?,?,'ONLINE',?,?,?,'Default','A',1,'lala.gg',?, 'agent',?,0,?,?,?,?,?,?, 'auto_dns')""",
+                         (sid, f"legacy-{sid}", f"Legacy {sid}", ip, now.isoformat(), old, old,
+                          panel.encrypt_text(f"token-{sid}"), now.isoformat(), source["traffic_month_key"],
+                          status, f"old-{sid}", None if sid % 2 else "", old, ip))
+            server = conn.execute("SELECT * FROM servers WHERE id=?", (sid,)).fetchone()
+            service._hold_auto(conn, server)
+            conn.execute("INSERT INTO settings VALUES (?,?)",
+                         (f"{service.LEGACY_REVIEW_PREFIX}{sid}:old-{sid}", f"old-{sid}"))
+            if sid in blocked[:proven_count]:
+                status_from_provider, message = ("NEEDS_VERIFICATION", "Trạng thái lala.gg: completed.")
+                if sid != blocked[0]:
+                    status_from_provider = "POLLING"
+                    message = "Đã nhận Job ID. Chờ kiểm tra và heartbeat. Trạng thái lala.gg: completed."
+                service._insert_history(conn, server, status_from_provider, message,
+                                        now - timedelta(days=3), f"previous-job-{sid}")
+            service._insert_history(conn, server, status, "Kết quả kiểm tra IPv4 cũ.", now)
+        conn.execute("INSERT INTO settings VALUES (?,?)",
+                     (service.ACCOUNT_RETRY_AFTER, (now + timedelta(minutes=10)).isoformat()))
+    for sid in blocked:
+        enable_auto(panel, sid)
+    panel.ensure_schema()
+    with closing(panel.db()) as conn:
+        assert set(service.auto_holds(conn)) == set(range(4, 35))
+    assert all(not row(panel, sid)["ip_change_provider_job_id"] for sid in blocked)
+
+    client = panel.app.test_client()
+    assert client.post("/ip-change/legacy-recovery", data={"action": "check"}).status_code == 403
+    with client.session_transaction() as session:
+        session["_user_id"] = "admin"
+    page = client.get("/ip-change")
+    assert "31 lượt cũ thiếu Job ID" in page.text
+    assert page.text.count("Có bằng chứng kết thúc") == proven_count
+    with client.session_transaction() as session:
+        csrf = session["ip_change_csrf"]
+
+    # The worker releases only what is backed by evidence. It cannot POST for either group yet.
+    service._worker_cycle(panel)
+    http.assert_not_called()
+    with closing(panel.db()) as conn:
+        assert set(service.auto_holds(conn)) == set(range(4, 35)) - set(blocked[:proven_count])
+        refs = [item["reference"] for item in service.legacy_recovery_items(panel, conn)
+                if item["server_id"] in blocked]
+    assert len(refs) == 7 - proven_count
+    for ref in refs:
+        assert f'value="{ref}"' in page.text
+
+    form = {"csrf_token": csrf, "action": "confirm", "provider_outcome": "finished", "attempt": refs}
+    # A stale or forged selection must roll back the whole batch.
+    assert client.post("/ip-change/legacy-recovery", data=dict(form, attempt=[*refs, "invalid"])).status_code == 302
+    with closing(panel.db()) as conn:
+        assert all(service.auto_hold(conn, sid) for sid in blocked[proven_count:])
+    assert client.post("/ip-change/legacy-recovery", data=form).status_code == 302
+    assert client.post("/ip-change/legacy-recovery", data=form).status_code == 302  # Replay is stale.
+    http.assert_not_called()
+    assert [row(panel, sid)["ip_change_status"] for sid in blocked] == ["RECOVERY_APPROVED"] * 7
+    with closing(panel.db()) as conn:
+        assert set(service.auto_holds(conn)) == set(range(4, 28))
+        assert conn.execute("SELECT COUNT(*) FROM ip_change_history WHERE status='RECOVERY_APPROVED'").fetchone()[0] == 7
+
+    with closing(panel.db()) as conn, conn:
+        conn.execute("UPDATE settings SET value=? WHERE key=?", (old, service.ACCOUNT_RETRY_AFTER))
+        assert not service._provider_busy(conn)
+    service._worker_cycle(panel)
+    http.assert_not_called()  # Evidence used before approval cannot authorize a new POST.
+    for sid in blocked:
+        change(panel, sid, last_seen=panel.utcnow(), ip_change_ipv4_confirmed_at=panel.utcnow())
+        enable_auto(panel, sid)
+
+    http.side_effect = [response for sid in blocked
+                        for response in (reply("queued", job=f"job-{sid}"), reply("completed", job=f"job-{sid}"))]
+    service._worker_cycle(panel)
+    service._worker_cycle(panel)
+    assert [call.args[0] for call in http.call_args_list] == ["POST"]
+    assert sum(row(panel, sid)["ip_change_status"] in service.QUEUE_STATES for sid in blocked) == 5
+    for sid in blocked:
+        assert row(panel, sid)["ip_change_status"] == "POLLING"
+        due(panel, sid)
+        current = row(panel, sid)
+        assert current["ip_change_status"] == "NEEDS_VERIFICATION"
+        assert service.request_wait_until(current) >= service._parse(current["ip_change_last_request_at"]) + service.COOLDOWN
+        assert sum(row(panel, other)["ip_change_status"] in service.QUEUE_STATES for other in blocked) <= 5
+
+    calls = http.call_args_list
+    assert [call.args[0] for call in calls] == ["POST", "GET"] * 7
+    assert [call.kwargs["headers"]["Authorization"] for call in calls[::2]] == [
+        f"Bearer token-{sid}" for sid in blocked]
+    assert len({call.kwargs["headers"]["Idempotency-Key"] for call in calls[::2]}) == 7
+    assert all(call.args[1].endswith(f"?id=job-{sid}") for call, sid in zip(calls[1::2], blocked))
+    assert [row(panel, sid)["ip_change_status"] for sid in range(4, 28)] == statuses[:24]
+    assert not service.start_change(panel, 4)[0]
+    with closing(panel.db()) as conn:
+        assert set(service.auto_holds(conn)) == set(range(4, 28))
+        assert conn.execute("SELECT COUNT(*) FROM settings WHERE key GLOB ?",
+                            (service.LEGACY_REVIEW_PREFIX + "*",)).fetchone()[0] == 24
+        assert conn.execute("SELECT COUNT(*) FROM ip_change_attempts WHERE mode='auto_dns'").fetchone()[0] == 7
+    service._worker_cycle(panel)
+    assert http.call_count == 14
+
+
+def test_legacy_review_requires_new_heartbeat_and_china_check_for_auto(queue):
+    panel, http = queue
+    enable_auto(panel, 1)
+    now = panel.utcnow()
+    server = row(panel, 1)
+    change(panel, 1, ip_change_status="VERIFIED", ip_change_idempotency_key="old",
+           ip_change_ipv4_confirmed_at=now)
+    with closing(panel.db()) as conn, conn:
+        conn.execute("INSERT INTO settings VALUES (?,?)", (service.LEGACY_REVIEW_PREFIX + "1:old", "old"))
+        conn.execute("INSERT INTO settings VALUES (?,?)",
+                     (service._key_reservation(panel, "token-1"), "1:old:post"))
+    service._worker_cycle(panel)
+    http.assert_not_called()
+    assert not service.start_change(panel, 1)[0]
+    with closing(panel.db()) as conn, conn:
+        with pytest.raises(ValueError, match=service.LEGACY_REVIEW_MESSAGE):
+            panel._ip_change_save(conn, row(panel, 1), "lala.gg", "replacement", None, True)
+    assert review(panel, 1, "finished")
+    with closing(panel.db()) as conn:
+        assert not service.server_has_reserved_key(conn, 1)
+    service._worker_cycle(panel)
+    http.assert_not_called()
+
+    change(panel, 1, last_seen=panel.utcnow(), ip_change_ipv4_confirmed_at=panel.utcnow())
+    service._worker_cycle(panel)
+    http.assert_not_called()
+
+    enable_auto(panel, 1)
+    service._enqueue_auto(panel, 1)
+    assert row(panel, 1)["ip_change_status"] == "PENDING"
+    change(panel, 1, china_outbound_last_check=now)
+    service._worker_cycle(panel)
+    assert row(panel, 1)["ip_change_status"] == "CANCELLED"
+    http.assert_not_called()
+
+    enable_auto(panel, 1)
+    http.side_effect = [reply("queued")]
+    service._worker_cycle(panel)
+    assert row(panel, 1)["ip_change_status"] == "POLLING"
+    assert http.call_count == 1
+    assert row(panel, 1)["current_ip"] == server["current_ip"]
+
+
+@pytest.mark.parametrize("unreliable", ["connectivity", "different_attempt", "conflict", "other_job",
+                                        "legacy_get", "later_poll", "later_post"])
+def test_legacy_evidence_does_not_clear_uncertain_attempt(queue, unreliable):
+    panel, http = queue
+    enable_auto(panel, 1)
+    change(panel, 1, ip_change_status="VERIFIED", ip_change_idempotency_key="old")
+    now = datetime.now(timezone.utc)
+    server = row(panel, 1)
+    with closing(panel.db()) as conn, conn:
+        service._hold_auto(conn, server)
+        conn.execute("INSERT INTO settings VALUES (?,?)", (service.LEGACY_REVIEW_PREFIX + "1:old", "old"))
+        if unreliable == "connectivity":
+            service._insert_history(conn, server, "VERIFIED", "Đã xác minh kết nối IPv4 mới.", now)
+        elif unreliable == "different_attempt":
+            service._insert_history(conn, dict(server, ip_change_idempotency_key="different"),
+                                    "NEEDS_VERIFICATION", "Trạng thái lala.gg: completed.", now, "job")
+        elif unreliable == "legacy_get":
+            service._insert_history(conn, server, "NEEDS_VERIFICATION",
+                                    "Đã nhận kết quả GET. Chờ heartbeat và kiểm tra kết nối IPv4. "
+                                    "Trạng thái lala.gg: completed.", now, "job")
+        else:
+            if unreliable == "conflict":
+                service._insert_history(conn, server, "POLLING", "[Chẩn đoán: conflict, HTTP 409]", now, "job")
+            service._insert_history(conn, server, "NEEDS_VERIFICATION", "Trạng thái lala.gg: completed.", now, "job")
+            if unreliable == "other_job":
+                service._insert_history(conn, server, "NEEDS_VERIFICATION", "Trạng thái lala.gg: completed.", now, "other")
+            if unreliable == "later_poll":
+                service._insert_history(conn, server, "POLLING", "Trạng thái lala.gg: running.", now, "job")
+            if unreliable == "later_post":
+                service._insert_history(conn, server, "SUBMITTING", "Đang gửi yêu cầu tới provider.", now)
+    assert service.recover_proven_legacy(panel) == 0
+    service._worker_cycle(panel)
+    http.assert_not_called()
+    assert not service.start_change(panel, 1)[0]
+    with closing(panel.db()) as conn:
+        assert service.legacy_recovery_items(panel, conn)[0]["proven"] is False
+
+
+def test_legacy_bulk_recovery_keeps_newer_uncertain_post(queue, monkeypatch):
+    panel, http = queue
+    monkeypatch.setattr(service, "wake_worker", Mock())
+    change(panel, 1, ip_change_status="PROVIDER_REVIEW", ip_change_idempotency_key="current",
+           ip_change_last_error="Chưa rõ kết quả POST.")
+    server = row(panel, 1)
+    now = datetime.now(timezone.utc)
+    with closing(panel.db()) as conn, conn:
+        service._hold_auto(conn, server)
+        service._reserve_key(panel, conn, server, "token-1")
+        for attempt in ("proven", "unknown", "another"):
+            conn.execute("INSERT INTO settings VALUES (?,?)",
+                         (f"{service.LEGACY_REVIEW_PREFIX}1:{attempt}", attempt))
+        service._insert_history(conn, dict(server, ip_change_idempotency_key="proven"), "NEEDS_VERIFICATION",
+                                "Trạng thái lala.gg: completed.", now, "old-job")
+    client = panel.app.test_client()
+    with client.session_transaction() as session:
+        session["_user_id"] = "admin"
+    client.get("/ip-change")
+    with client.session_transaction() as session:
+        csrf = session["ip_change_csrf"]
+    assert client.post("/ip-change/legacy-recovery", data={"action": "check", "csrf_token": csrf}).status_code == 302
+    with closing(panel.db()) as conn:
+        remaining = service.legacy_recovery_items(panel, conn)
+        assert len(remaining) == 2
+        assert all(not item["current"] and not item["proven"] for item in remaining)
+        refs = [item["reference"] for item in remaining]
+    assert service.approve_legacy_batch(panel, refs, "not_accepted")[0] == 2
+    assert row(panel, 1)["ip_change_status"] == "PROVIDER_REVIEW"
+    assert row(panel, 1)["ip_change_idempotency_key"] == "current"
+    assert service.start_change(panel, 2)[0]
+    service._worker_cycle(panel)
+    http.assert_not_called()
+    assert row(panel, 2)["ip_change_status"] == "PENDING"
+    with closing(panel.db()) as conn:
+        assert service.auto_hold(conn, 1)["value"] == "current"
+        assert service.server_has_reserved_key(conn, 1)
+        assert not service.legacy_review_pending(conn, 1)
+        assert service._provider_busy(conn)
+
+
+def test_review_current_attempt_releases_account_but_preserves_older_vps_hold(queue):
+    panel, http = queue
+    change(panel, 1, ip_change_status="ACCOUNT_BUSY", ip_change_idempotency_key="current",
+           ip_change_last_error=service.ACCOUNT_BUSY_MESSAGE)
+    with closing(panel.db()) as conn, conn:
+        service._hold_auto(conn, row(panel, 1))
+        conn.execute("INSERT INTO settings VALUES (?,?)", (service.LEGACY_REVIEW_PREFIX + "1:older", "older"))
+    assert review(panel, 1, "finished")
+    with closing(panel.db()) as conn:
+        assert service.auto_hold(conn, 1)["value"] == "older"
+        assert not service._provider_busy(conn)
+    assert not service.start_change(panel, 1)[0]
+    assert service.start_change(panel, 2)[0]
+    http.side_effect = [reply("queued")]
+    service._worker_cycle(panel)
+    assert http.call_count == 1
+    assert row(panel, 2)["ip_change_status"] == "POLLING"
+
+
+@pytest.mark.parametrize("evidence", ["china_ok", "running", "other_attempt", "other_job", "legacy_conflict"])
 def test_legacy_connectivity_history_without_provider_proof_blocks_post(queue, evidence):
     panel, http = queue
     now = datetime.now(timezone.utc)
@@ -147,6 +404,9 @@ def test_legacy_connectivity_history_without_provider_proof_blocks_post(queue, e
         elif evidence == "other_attempt":
             service._insert_history(conn, dict(server, ip_change_idempotency_key="other"), "NEEDS_VERIFICATION",
                                     "Trạng thái lala.gg: completed.", now, "job")
+        elif evidence == "other_job":
+            service._insert_history(conn, server, "NEEDS_VERIFICATION",
+                                    "Trạng thái lala.gg: completed.", now, "another-job")
         elif evidence == "legacy_conflict":
             service._insert_history(conn, server, "POLLING", "[Chẩn đoán: conflict, HTTP 409]", now, "job")
             service._insert_history(conn, server, "NEEDS_VERIFICATION",
@@ -224,10 +484,19 @@ def test_uncertain_get_keeps_slot_and_spacing(queue, bad):
     assert row(panel, 2)["ip_change_status"] == "PENDING"
     assert service._parse(row(panel, 1)["ip_change_poll_after"]) > datetime.now(timezone.utc)
     assert [c.args[0] for c in http.call_args_list] == ["POST", "GET"]
+    with closing(panel.db()) as conn:
+        assert service.auto_hold(conn, 1)
+    http.side_effect = [reply("completed"), reply("queued", job="two")]
+    due(panel, 1)
+    assert [c.args[0] for c in http.call_args_list] == ["POST", "GET", "GET", "POST"]
+    assert row(panel, 2)["ip_change_status"] == "POLLING"
+    with closing(panel.db()) as conn:
+        assert not service.auto_hold(conn, 1)
 
 
 @pytest.mark.parametrize("error,state", [
     (requests.ReadTimeout(), "PROVIDER_REVIEW"), (requests.ConnectTimeout(), "PROVIDER_REVIEW"),
+    (reply(status=409, body={"job_id": "unattributed"}), "PROVIDER_REVIEW"),
     (reply(status=409, body={"error": {"code": "change_in_progress"}, "job": "external"}), "ACCOUNT_BUSY"),
     (reply(status=409, body={"error": "change_in_progress"}), "ACCOUNT_BUSY"),
     (reply(status=409, body={"code": 409, "error_code": "change_in_progress", "job_id": "external"}), "ACCOUNT_BUSY"),
@@ -243,6 +512,7 @@ def test_uncertain_post_blocks_account_until_review(queue, error, state):
     panel.ensure_schema()
     service._worker_cycle(panel)
     assert row(panel, 1)["ip_change_status"] == state
+    assert row(panel, 1)["ip_change_provider_job_id"] is None
     assert not service.start_change(panel, 1)[0]
     assert service.key_change_problem(row(panel, 1), datetime.now(timezone.utc))
     if state == "ACCOUNT_BUSY":
@@ -268,10 +538,14 @@ def test_migrates_multiple_old_jobs_and_keeps_historical_hold(queue):
                         reply("completed", job="2"), reply("queued", job="3")]
     service._worker_cycle(panel)
     assert row(panel, 2)["ip_change_status"] == "POLLING"
+    assert row(panel, 3)["ip_change_status"] == "PENDING"
     due(panel, 2)
     panel.ensure_schema()
-    assert row(panel, 3)["ip_change_status"] == "PENDING"
+    assert row(panel, 3)["ip_change_status"] == "POLLING"
+    with closing(panel.db()) as conn:
+        assert service.auto_hold(conn, 1)["value"] == "older"
     assert review(panel, 1, "finished")
+    assert row(panel, 1)["ip_change_status"] == "NEEDS_VERIFICATION"
     service._worker_cycle(panel)
     assert [c.args[0] for c in http.call_args_list] == ["GET", "GET", "GET", "POST"]
 

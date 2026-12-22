@@ -8066,6 +8066,9 @@ def ip_change_page():
         china_now = datetime.now(timezone.utc)
         daily, recent = ip_change_service.auto_usage(conn, now)
         holds = ip_change_service.auto_holds(conn)
+        legacy_reviews = {sid for sid in holds if ip_change_service.legacy_review_pending(conn, sid)}
+        legacy_recovery = (ip_change_service.legacy_recovery_items(sys.modules[__name__], conn)
+                           if legacy_reviews and current_user.get_id() == "admin" else [])
         recheck = set()
         for row in rows:
             lock = ip_change_service._parse(row["ip_change_auto_locked_until"])
@@ -8079,6 +8082,7 @@ def ip_change_page():
         china = _vps_china_display(row, cfg, china_now)
         warning = ip_change_service.task_warning(row)
         hold = holds.get(row["id"])
+        legacy_review = row["id"] in legacy_reviews
         task_label = IP_CHANGE_TASK_LABELS.get(task, task)
         old_block_resolved = (task == "NEW_IP_BLOCKED" and china["china_display_status"] == "NORMAL"
                               and china["china_display_family"] in ("V4", "V4+V6"))
@@ -8139,9 +8143,11 @@ def ip_change_page():
             auto=bool(row["ip_change_auto_enabled"]),
             task_label=task_label, task_active=task in ip_change_service.ACTIVE_STATES,
             task_reason=reason, task_summary=summary.strip(),
-            request_problem=ip_change_service.request_problem(row, now, manual=True),
+            request_problem=(ip_change_service.LEGACY_REVIEW_MESSAGE if legacy_review
+                             else ip_change_service.request_problem(row, now, manual=True)),
             recovery_reference=ip_change_service.recovery_reference(sys.modules[__name__], row, hold),
-            recovery_probe_reference=ip_change_service.recovery_probe_reference(sys.modules[__name__], row),
+            recovery_probe_reference=("" if legacy_review
+                                      else ip_change_service.recovery_probe_reference(sys.modules[__name__], row)),
             account_busy=task == "ACCOUNT_BUSY",
             auto_used=used, auto_today=daily.get(row["id"], 0), auto_grant_expiries=grants,
             auto_locked_until=lock_until.isoformat() if locked else "",
@@ -8150,6 +8156,7 @@ def ip_change_page():
         ))
     return Response(render_template(
         "ip_change.html", ip_servers=servers, counts=counts, api_labels=IP_CHANGE_API_LABELS,
+        legacy_recovery=legacy_recovery, task_labels=IP_CHANGE_TASK_LABELS,
         locals=sorted({server["local"] for server in servers if server["local"]}),
         csrf=_ip_change_csrf_token(), today=today.isoformat(), auto_limit=ip_change_service.AUTO_LIMIT,
         server_now=now.isoformat(), midnight=midnight.isoformat(), has_mainland_probe=bool(probe),
@@ -8208,6 +8215,8 @@ def _ip_change_save(conn, row, provider, token, issued_on, auto):
     changing_provider = provider != _ip_change_provider(row["ip_change_provider"])
     released = ""
     if replace_token or changing_provider:
+        if ip_change_service.legacy_review_pending(conn, row["id"]):
+            raise ValueError(ip_change_service.LEGACY_REVIEW_MESSAGE)
         # The caller holds BEGIN IMMEDIATE and ``row`` was read inside it, so a
         # claim (PENDING -> SUBMITTING) cannot interleave with this check.
         now = datetime.now(timezone.utc)
@@ -8409,6 +8418,26 @@ def ip_change_recovery(server_id):
         ip_change_service.wake_worker(sys.modules[__name__], queued=True)
     flash(message)
     return redirect(url_for("ip_change_page", server=server_id, _anchor=f"ip-vps-{server_id}"))
+
+
+@app.post("/ip-change/legacy-recovery")
+@login_required
+def ip_change_legacy_recovery():
+    if current_user.get_id() != "admin" or not _ip_change_csrf_ok():
+        abort(403)
+    main = sys.modules[__name__]
+    if request.form.get("action") == "check":
+        count = ip_change_service.recover_proven_legacy(main)
+        message = f"Đã giải phóng {count} lượt có bằng chứng kết thúc trong lịch sử."
+    elif request.form.get("action") == "confirm":
+        count, message = ip_change_service.approve_legacy_batch(
+            main, request.form.getlist("attempt"), request.form.get("provider_outcome", ""))
+    else:
+        abort(400)
+    if count:
+        ip_change_service.wake_worker(main, queued=True)
+    flash(message)
+    return redirect(url_for("ip_change_page", _anchor="ip-legacy-recovery"))
 
 
 @app.get("/servers/<int:server_id>/ip-change/history")
