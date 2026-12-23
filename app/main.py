@@ -1085,6 +1085,14 @@ def ensure_schema():
     # another system repurposes the same Cloudflare record ID/content.
     safe_add_column(conn, "dns_pool_assignments", "expected_content_a", "expected_content_a TEXT")
     safe_add_column(conn, "dns_pool_assignments", "expected_content_aaaa", "expected_content_aaaa TEXT")
+    conn.execute("""CREATE TABLE IF NOT EXISTS dns_autolock_pending (
+        assignment_id INTEGER PRIMARY KEY, pool_id INTEGER NOT NULL, server_id INTEGER NOT NULL,
+        scope TEXT NOT NULL, record_id TEXT NOT NULL, ip TEXT NOT NULL, blocked_at REAL NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_dns_autolock_pending_pool ON dns_autolock_pending(pool_id)")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS dns_autolock_assignment_deleted
+        AFTER DELETE ON dns_pool_assignments BEGIN
+            DELETE FROM dns_autolock_pending WHERE assignment_id=OLD.id;
+        END""")
     # Global reservation invariant: one VPS may belong to only one DNS Pool.
     # V8.9.9.38: never discard duplicate historical assignment metadata silently.
     # Archive every conflicting row (including Cloudflare record IDs) before dedupe so
@@ -3157,7 +3165,7 @@ def _pool_reconcile_unattached_records(conn,cf_cfg,zid,pool):
             log_activity("DNS_POOL_UNATTACHED_RETRY",f"{pool['name']} / {lc}: giữ record ownership dự phòng: {e}","WARNING",r["server_id"])
     return blocked
 
-def _pool_repair_active_content(conn,cf_cfg,zid,assignment,server_row,pool,cfg,group_limits=None):
+def _pool_repair_active_content(conn,cf_cfg,zid,assignment,server_row,pool,cfg,group_limits=None,*,before_change=None):
     """Repair genuine provider IP drift in place without overwriting repurposed DNS.
 
     The last proven Cloudflare content is the ownership boundary. We only PUT a
@@ -3197,6 +3205,8 @@ def _pool_repair_active_content(conn,cf_cfg,zid,assignment,server_row,pool,cfg,g
     if expected==owned:
         return True,"ALREADY_CURRENT"
 
+    if before_change and before_change():
+        return False,"DNS_AUTO_LOCK"
     try:
         cloudflare_update_typed_record(cf_cfg,zid,rid,family,expected,pool["name"],ttl=int(pool["ttl"] or 60))
     except Exception as e:
@@ -3217,7 +3227,7 @@ def _pool_repair_active_content(conn,cf_cfg,zid,assignment,server_row,pool,cfg,g
         return False,"IP_CHANGED_AGAIN_DURING_UPDATE"
     return True,"OK"
 
-def _pool_delete_assignment_records(conn,cf_cfg,zid,a):
+def _pool_delete_assignment_records(conn,cf_cfg,zid,a,*,before_change=None):
     # Every controller-owned DELETE, including ORPHAN cleanup, obeys DNS Freeze.
     if not dns_delete_allowed():
         raise RuntimeError("DNS Freeze đang bật; không xóa record.")
@@ -3259,6 +3269,8 @@ def _pool_delete_assignment_records(conn,cf_cfg,zid,a):
                 conn.commit()
             if rec_content!=expected_owned:
                 raise RuntimeError(f"{fam}: record ID vẫn cùng hostname/type nhưng content đã đổi ngoài ownership đã chứng minh; giữ record, không DELETE mù.")
+            if before_change and before_change():
+                return False
             cloudflare_delete_record(cf_cfg,zid,rid)
             state2,_=cloudflare_get_record_state(cf_cfg,zid,rid)
             if state2=="ERROR": raise RuntimeError(f"{fam}: không xác minh được sau DELETE.")
@@ -3266,6 +3278,7 @@ def _pool_delete_assignment_records(conn,cf_cfg,zid,a):
         # FOUND->deleted or already NOT_FOUND: DB can safely forget this family.
         conn.execute(f"UPDATE dns_pool_assignments SET {col}=NULL,updated_at=? WHERE id=?",(utcnow(),a["id"]))
         conn.commit()
+    return True
 
 
 def _pool_choose_standby(conn,pool,local_code,exclude_ids,cfg,group_limits=None):
@@ -3460,10 +3473,11 @@ def _server_group_cycle_busy(conn, server_row):
 # Only independent China BLOCKED evidence is ever counted -- never traffic
 # exhaustion, OFFLINE, connection/DNS/Cloudflare/API-key errors, manual IP
 # change, UNKNOWN/STALE/SUSPECT/RECOVERING, handoff counts or VPS-replacement
-# counts. State lives in the existing `settings` table (no schema change):
+# counts. Confirmed events and locks live in the existing `settings` table:
 #   dns_autolock_v102:<pool_id>:events  bounded JSON list of counted IPs
 #   dns_autolock_v102:<pool_id>:lock    exists ONLY while the Pool is locked
-# Lock == control_enabled=0 + lock row, written in ONE BEGIN IMMEDIATE.
+# A pending row preserves an accepted BLOCKED sample until Cloudflare ownership
+# is verified. Lock == control_enabled=0 + lock row in one transaction.
 # ---------------------------------------------------------------------------
 AUTOLOCK_THRESHOLD=4
 AUTOLOCK_WINDOW_SECONDS=24*3600
@@ -3567,92 +3581,117 @@ def _autolock_write_lock(conn,pool_id,state):
 def _autolock_is_locked(conn,pool_id):
     return conn.execute("SELECT 1 FROM settings WHERE key=?",(_autolock_lock_key(pool_id),)).fetchone() is not None
 
-def _autolock_collect_one(conn,pool,assignment,cfg,now_ts):
-    """Independent China BLOCKED evidence for ONE ACTIVE assignment, else None.
-
-    Deliberately does NOT use _pool_server_eligible(): a VPS that is both
-    EXHAUSTED and genuinely China-BLOCKED still counts, but only because of the
-    China evidence, never because of exhaustion. The counted IP is always the
-    assignment's own proven expected_content of the Pool family (never a
-    substituted current_ip) and must still equal the VPS's current IP.
-    """
-    try:
-        family=str(pool["dns_family"] or "A").upper()
-        if family not in ("A","AAAA"): return None
-        if str(assignment["state"] or "").upper()!="ACTIVE": return None
-        if int(assignment["pool_id"])!=int(pool["id"]): return None
-        v6=(family=="AAAA")
-        if not str(assignment["record_id_aaaa" if v6 else "record_id_a"] or "").strip(): return None
-        expected=_autolock_norm_ip(assignment["expected_content_aaaa" if v6 else "expected_content_a"],family)
-        if not expected: return None
-        srv=conn.execute("SELECT * FROM servers WHERE id=?",(int(assignment["server_id"]),)).fetchone()
-        if not srv or str(srv["status"] or "").upper()!="ONLINE": return None
-        if str(srv["dns_family"] or "NONE").upper()!=family: return None
-        current=_autolock_norm_ip(srv["current_ipv6" if v6 else "current_ip"],family)
-        if not current or current!=expected: return None
-        suffix="_v6" if v6 else ""
-        # Cheap pre-filter first: healthy Pools (no BLOCKED status at all) must not
-        # pay for the group-profile lookups below on every 10 s cycle.
-        if "BLOCKED" not in (str(srv["china_status"+suffix] or "").upper(),
-                             str(srv["china_outbound_status"+suffix] or "").upper()):
-            return None
-        fam_name="ipv6" if v6 else "ipv4"
-        if not china_family_enabled_for_server(srv,fam_name,cfg): return None
-        if china_dns_gate_family(srv,fam_name,cfg)!="BLOCKED": return None
-        now=datetime.fromtimestamp(now_ts,timezone.utc)
-        sources=[]
-        if china_check_active(srv,cfg):
-            sources.append("probe")
-        if china_outbound_active(srv,cfg):
-            sources.append("outbound")
-        episodes=[]
-        for source in sources:
-            proof=_china_verified_evidence(conn,srv,family,source,now,cfg)
-            if proof and proof["state"]=="BLOCKED":
-                began=ip_change_service._parse(proof.get("episode"))
-                if began:
-                    episodes.append(began.timestamp())
-        if not episodes or min(episodes)<now_ts-AUTOLOCK_WINDOW_SECONDS:
-            return None
-        return {"ip":expected,"fam":family,"sid":int(srv["id"]),"aid":int(assignment["id"]),
-                "ts":min(episodes)}
-    except Exception:
-        return None   # any doubt => not evidence (fail closed against false locks)
+def _autolock_collect_one(conn, pool, assignment, cfg, now_ts):
+    """Find address-bound China evidence for one ACTIVE assignment."""
+    family = str(pool["dns_family"] or "A").upper()
+    if family not in ("A", "AAAA") or assignment["state"] != "ACTIVE" or assignment["pool_id"] != pool["id"]:
+        return None
+    v6 = family == "AAAA"
+    if not str(assignment["record_id_aaaa" if v6 else "record_id_a"] or "").strip():
+        return None
+    srv = conn.execute("SELECT * FROM servers WHERE id=?", (assignment["server_id"],)).fetchone()
+    if not srv or srv["status"] != "ONLINE" or srv["dns_family"] != family:
+        return None
+    current = _autolock_norm_ip(srv["current_ipv6" if v6 else "current_ip"], family)
+    owned = assignment["expected_content_aaaa" if v6 else "expected_content_a"]
+    if not current or (owned and current != _autolock_norm_ip(owned, family)):
+        return None
+    if all(_china_publication_state(srv, family, source) != "BLOCKED" for source in ("probe", "outbound")):
+        return None
+    if china_dns_gate_family(srv, "ipv6" if v6 else "ipv4", cfg) != "BLOCKED":
+        return None
+    now = datetime.fromtimestamp(now_ts, timezone.utc)
+    assigned = ip_change_service._parse(assignment["assigned_at"])
+    episodes = []
+    for source, enabled in (("probe", china_check_active(srv, cfg)), ("outbound", china_outbound_active(srv, cfg))):
+        proof = _china_verified_evidence(conn, srv, family, source, now, cfg) if enabled else None
+        if proof and proof["state"] == "BLOCKED":
+            began = ip_change_service._parse(proof.get("episode"))
+            observed = ip_change_service._parse(proof["at"])
+            if began and began <= observed and (not assigned or assigned <= observed):
+                episodes.append((observed if assigned and began < assigned else began).timestamp())
+    if not episodes or min(episodes) < now_ts - AUTOLOCK_WINDOW_SECONDS:
+        return None
+    return {"ip": current, "fam": family, "ts": min(episodes)}
 
 
-def _autolock_apply(conn,pool,evidence,lease_token,now_ts=None,*,cfg=None,runtime=None):
-    """Merge new distinct-IP evidence; lock at the threshold. True iff locked now.
+def _autolock_stage(conn, pool, assignment, evidence, now_ts):
+    events, _, _ = _autolock_state(conn, pool, now_ts)
+    if any(e["ip"] == evidence["ip"] and e["fam"] == evidence["fam"] for e in events):
+        return
+    rid = assignment["record_id_aaaa" if evidence["fam"] == "AAAA" else "record_id_a"]
+    scope = json.dumps(_autolock_scope(conn, pool))
+    conn.execute("""INSERT INTO dns_autolock_pending
+        (assignment_id,pool_id,server_id,scope,record_id,ip,blocked_at) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(assignment_id) DO UPDATE SET scope=excluded.scope, record_id=excluded.record_id,
+            ip=excluded.ip, blocked_at=excluded.blocked_at
+        WHERE scope<>excluded.scope OR record_id<>excluded.record_id OR ip<>excluded.ip OR blocked_at<?""",
+        (assignment["id"], pool["id"], assignment["server_id"], scope, rid.strip(), evidence["ip"],
+         evidence["ts"], now_ts - AUTOLOCK_WINDOW_SECONDS))
 
-    Reads first (no write lock) and only opens BEGIN IMMEDIATE when something
-    must be persisted, so unlocked quiet Pools cost a single tiny SELECT.
-    """
-    pool_id=int(pool["id"]); now_ts=_autolock_now() if now_ts is None else now_ts
-    events,zone_id,raw=_autolock_state(conn,pool,now_ts)
-    cfg=cfg if cfg is not None else load_settings()
-    if evidence:
-        cf_cfg,zid=runtime() if runtime else _pool_cf_runtime(conn,pool)
-        if zone_id!=zid:
-            events,zone_id=[],zid
-    known={(e["fam"],e["ip"]) for e in events}
-    verified=set(known)
-    new=[]
-    for ev in evidence:
-        key=(ev["fam"],ev["ip"])
-        if key in verified:
-            continue
-        # A stale ACTIVE assignment alone cannot supply evidence. Verify only
-        # newly observed blocked IPs through the existing ownership checker.
-        assignment=conn.execute("SELECT * FROM dns_pool_assignments WHERE id=?",(ev["aid"],)).fetchone()
-        server=conn.execute("SELECT * FROM servers WHERE id=?",(ev["sid"],)).fetchone()
-        if assignment and server and _pool_verify_assignment_records(conn,cf_cfg,zid,assignment,server,pool)[0]:
-            new.append(ev)
-            verified.add(key)
-            if len(verified)>=AUTOLOCK_THRESHOLD:
-                break
-    if raw is None and not new:
+
+def _autolock_stage_report(conn, server_id, family, cfg, now):
+    """Journal BLOCKED within the same transaction as the verified China result."""
+    if not cfg.get("new_dns_pool_controller_enabled", True):
+        return
+    assignment = conn.execute("SELECT * FROM dns_pool_assignments WHERE server_id=? AND state='ACTIVE'",
+                              (server_id,)).fetchone()
+    if not assignment:
+        return
+    pool = conn.execute("SELECT * FROM dns_pools WHERE id=? AND enabled=1 AND control_enabled=1 AND dns_family=?",
+                        (assignment["pool_id"], family)).fetchone()
+    if pool and not _autolock_is_locked(conn, pool["id"]):
+        now_ts = now.timestamp()
+        evidence = _autolock_collect_one(conn, pool, assignment, cfg, now_ts)
+        if evidence:
+            _autolock_stage(conn, pool, assignment, evidence, now_ts)
+
+
+def _autolock_pending(conn, pool_id):
+    return conn.execute("""SELECT * FROM dns_autolock_pending WHERE pool_id=?
+        ORDER BY blocked_at, assignment_id""", (pool_id,)).fetchall()
+
+
+def _autolock_apply(conn, pool, lease_token, runtime=None):
+    pool_id = pool["id"]
+    pending = _autolock_pending(conn, pool_id)
+    now_ts = _autolock_now()
+    events, zone_id, raw = _autolock_state(conn, pool, now_ts)
+    if not pending and raw is None:
         return False
-    scope=_autolock_scope(conn,pool)
-    if not new and _autolock_dump_events(events,scope,zone_id)==raw:
+    scope = _autolock_scope(conn, pool)
+    scope_json = json.dumps(scope)
+    family = scope[-1]
+    candidates = [row for row in pending if row["scope"] == scope_json
+                  and now_ts - AUTOLOCK_WINDOW_SECONDS <= row["blocked_at"] <= now_ts]
+    if candidates:
+        cf_cfg, zid = runtime() if runtime else _pool_cf_runtime(conn, pool)
+        if zone_id != zid:
+            events, zone_id = [], zid
+    known = {(e["fam"], e["ip"]) for e in events}
+    suffix = "aaaa" if family == "AAAA" else "a"
+    for entry in candidates:
+        ip = entry["ip"]
+        if (family, ip) in known:
+            continue
+        assignment = conn.execute("SELECT * FROM dns_pool_assignments WHERE id=? AND pool_id=? AND server_id=? AND state='ACTIVE'",
+                                  (entry["assignment_id"], pool_id, entry["server_id"])).fetchone()
+        if not assignment or str(assignment[f"record_id_{suffix}"] or "").strip() != entry["record_id"]:
+            continue
+        owned = assignment[f"expected_content_{suffix}"]
+        if owned and _autolock_norm_ip(owned, family) != ip:
+            continue
+        state, record = cloudflare_get_record_state(cf_cfg, zone_id, entry["record_id"])
+        if state == "ERROR":
+            raise RuntimeError("Chưa xác minh được Cloudflare record cho DNS Auto Lock.")
+        if (state != "FOUND" or not record or str(record.get("type", "")).upper() != family
+                or str(record.get("name", "")).strip().lower().rstrip(".") != scope[2]
+                or _autolock_norm_ip(record.get("content"), family) != ip):
+            continue
+        known.add((family, ip))
+        events.append({"ip": ip, "fam": family, "ts": entry["blocked_at"], "sid": entry["server_id"]})
+    events.sort(key=lambda e: e["ts"])
+    if not pending and (raw is None or raw == _autolock_dump_events(events, scope, zone_id)):
         return False
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -3661,22 +3700,18 @@ def _autolock_apply(conn,pool,evidence,lease_token,now_ts=None,*,cfg=None,runtim
         if (not cur or int(cur["enabled"] or 0)!=1 or int(cur["control_enabled"] or 0)!=1
                 or not lease or str(lease["token"] or "")!=str(lease_token or "")
                 or _autolock_is_locked(conn,pool_id)):
-            conn.rollback(); return False
-        for ev in new:
-            assignment=conn.execute("SELECT * FROM dns_pool_assignments WHERE id=?",(ev["aid"],)).fetchone()
-            fresh=_autolock_collect_one(conn,pool,assignment,cfg,now_ts) if assignment else None
-            if not fresh or fresh["ip"]!=ev["ip"] or fresh["sid"]!=ev["sid"] or fresh["ts"]!=ev["ts"]:
-                continue
-            if (ev["fam"],ev["ip"]) in known: continue
-            known.add((ev["fam"],ev["ip"]))
-            events.append({"ip":ev["ip"],"fam":ev["fam"],"ts":ev["ts"],"sid":ev["sid"]})
-            if len(events)>=AUTOLOCK_THRESHOLD:
-                break
-        events=events[-AUTOLOCK_MAX_EVENTS:]
+            raise RuntimeError("DNS Auto Lock: Pool hoặc cycle lease đã thay đổi.")
+        if _autolock_pending(conn, pool_id) != pending:
+            raise RuntimeError("DNS Auto Lock: có kết quả China Check mới, sẽ thử lại.")
+        if _autolock_state(conn, pool, now_ts)[2] != raw or _autolock_scope(conn, pool) != scope:
+            raise RuntimeError("DNS Auto Lock: cấu hình hoặc bộ đếm Pool đã thay đổi.")
+        committed_at = _autolock_now()
+        events = [e for e in events if committed_at - AUTOLOCK_WINDOW_SECONDS <= e["ts"] <= committed_at]
         locked=len(events)>=AUTOLOCK_THRESHOLD
-        dumped=_autolock_dump_events(events,scope,zone_id)
-        if dumped!=raw:
+        dumped = _autolock_dump_events(events[-AUTOLOCK_MAX_EVENTS:], scope, zone_id)
+        if (raw is not None or events) and dumped!=raw:
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",(_autolock_events_key(pool_id),dumped))
+        conn.execute("DELETE FROM dns_autolock_pending WHERE pool_id=?", (pool_id,))
         if locked:
             conn.execute("UPDATE dns_pools SET control_enabled=0,updated_at=? WHERE id=?",(utcnow(),pool_id))
             _autolock_write_lock(conn,pool_id,{"locked_at":utcnow(),"count":len(events),"cleanup":"PENDING","zone_id":zone_id})
@@ -3693,23 +3728,83 @@ def _autolock_apply(conn,pool,evidence,lease_token,now_ts=None,*,cfg=None,runtim
             pass
     return locked
 
-def _autolock_observe(conn,pool,cfg,lease_token,runtime=None):
-    now_ts=_autolock_now()
-    rows=conn.execute("SELECT * FROM dns_pool_assignments WHERE pool_id=? AND state='ACTIVE' ORDER BY id",(int(pool["id"]),)).fetchall()
-    evidence=[e for e in (_autolock_collect_one(conn,pool,a,cfg,now_ts) for a in rows) if e]
-    return _autolock_apply(conn,pool,evidence,lease_token,now_ts,cfg=cfg,runtime=runtime)
+def _autolock_observe(conn, pool, cfg, lease_token, runtime=None):
+    now_ts = _autolock_now()
+    rows = conn.execute("SELECT * FROM dns_pool_assignments WHERE pool_id=? AND state='ACTIVE' ORDER BY id",
+                        (pool["id"],)).fetchall()
+    # A current, verified v128 sample might predate the pending journal.
+    pending_ids = {r["assignment_id"] for r in _autolock_pending(conn, pool["id"])}
+    events, _, _ = _autolock_state(conn, pool, now_ts)
+    known = {(e["fam"], e["ip"]) for e in events}
+    candidates = []
+    for assignment in rows:
+        if assignment["id"] in pending_ids:
+            continue
+        evidence = _autolock_collect_one(conn, pool, assignment, cfg, now_ts)
+        if evidence and (evidence["fam"], evidence["ip"]) not in known:
+            candidates.append(assignment)
+    if candidates:
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            now_ts = _autolock_now()
+            for assignment in candidates:
+                evidence = _autolock_collect_one(conn, pool, assignment, cfg, now_ts)
+                if evidence:
+                    _autolock_stage(conn, pool, assignment, evidence, now_ts)
+    return _autolock_apply(conn, pool, lease_token, runtime)
 
-def _autolock_capture(conn,pool,assignment,cfg,lease_token,runtime=None):
-    """Last look at one assignment right before its DNS is removed. True iff locked now."""
-    try:
-        now_ts=_autolock_now()
-        ev=_autolock_collect_one(conn,pool,assignment,cfg,now_ts)
-        return _autolock_apply(conn,pool,[ev] if ev else [],lease_token,now_ts,cfg=cfg,runtime=runtime)
-    except Exception as e:
-        try: conn.rollback()
-        except Exception: pass
-        log_activity("DNS_AUTO_LOCK_ERROR",f"{pool['name']}: không ghi được bằng chứng China BLOCKED: {e}","WARNING")
+
+def _autolock_auto_pending(conn, server_id, cfg):
+    if not cfg.get("new_dns_pool_controller_enabled", True):
         return False
+    return conn.execute("""SELECT 1 FROM dns_pool_assignments a
+        JOIN dns_pools p ON p.id=a.pool_id JOIN dns_autolock_pending b ON b.pool_id=p.id
+        WHERE a.server_id=? AND a.state='ACTIVE' AND p.enabled=1 AND p.control_enabled=1 AND p.dns_family='A'
+        LIMIT 1""",
+        (server_id,)).fetchone() is not None
+
+
+def _autolock_before_auto(server_id, cfg=None):
+    """Flush an IPv4 Pool's evidence before the worker grants or sends an Auto POST."""
+    if cfg is not None and not cfg.get("new_dns_pool_controller_enabled", True):
+        return True
+    with closing(db()) as conn:
+        pool_ref = conn.execute("""SELECT p.* FROM dns_pools p
+            JOIN dns_pool_assignments a ON a.pool_id=p.id
+            JOIN servers s ON s.id=a.server_id
+            WHERE a.server_id=? AND a.state='ACTIVE' AND p.dns_family='A' AND p.enabled=1 AND p.control_enabled=1
+              AND s.ip_change_mode IN ('auto','auto_dns')
+              AND s.ip_change_status IN ('PENDING','SUBMITTING','POST_RETRY_WAIT')""",
+            (server_id,)).fetchone()
+        if not pool_ref:
+            return True
+        cfg = load_settings() if cfg is None else cfg
+        if not cfg.get("new_dns_pool_controller_enabled", True):
+            return True
+        token = None
+        try:
+            if not _autolock_auto_pending(conn, server_id, cfg):
+                # Only a current v128 measurement can qualify without a journal row.
+                assignment = conn.execute("SELECT * FROM dns_pool_assignments WHERE server_id=?",
+                                          (server_id,)).fetchone()
+                now_ts = _autolock_now()
+                evidence = _autolock_collect_one(conn, pool_ref, assignment, cfg, now_ts) if assignment else None
+                if not evidence:
+                    return True
+                events, _, _ = _autolock_state(conn, pool_ref, now_ts)
+                if any(e["fam"] == "A" and e["ip"] == evidence["ip"] for e in events):
+                    return True
+            token, pool = _pool_cycle_lease_begin(conn, pool_ref["id"])
+            if token:
+                _autolock_observe(conn, pool, cfg, token)
+            return True
+        except Exception as exc:
+            conn.rollback()
+            app.logger.warning("DNS Auto Lock deferred Auto IP for VPS %s: %s", server_id, exc)
+            return False
+        finally:
+            if token:
+                _pool_cycle_lease_end(conn, pool_ref["id"], token)
 
 def _autolock_force_off(conn,pool,lease_token):
     """Self-heal: a locked Pool must never run with Auto DNS ON (e.g. mixed versions)."""
@@ -3915,6 +4010,12 @@ def dns_pool_controller_cycle(*, frozen=False):
                     cf_runtime=_pool_cf_runtime(conn,pool)
                 return cf_runtime
 
+            def capture_before_change():
+                if not conn.execute("SELECT 1 FROM dns_autolock_pending WHERE pool_id=? LIMIT 1",
+                                    (pool["id"],)).fetchone():
+                    return False
+                return _autolock_apply(conn, pool, lease_token, runtime)
+
             # DNS Auto Lock checks ownership only for new BLOCKED evidence.
             # A Pool that is already locked can never run with Auto DNS ON (self
             # heal for mixed versions); otherwise record independent China BLOCKED
@@ -3926,13 +4027,13 @@ def dns_pool_controller_cycle(*, frozen=False):
                     _autolock_cleanup(conn,pool,lease_token,handoff_retry_seconds)
                 continue
             try:
-                just_locked=_autolock_observe(conn,pool,cfg,lease_token,runtime)
+                just_locked=_autolock_observe(conn, pool, cfg, lease_token, runtime)
             except Exception as lock_exc:
-                # A transient counting error must neither stop DNS nor lock the Pool.
+                # Keep this Pool's current DNS until pending evidence is resolved.
                 try: conn.rollback()
                 except Exception: pass
-                just_locked=False
                 log_activity("DNS_AUTO_LOCK_ERROR",f"{pool['name']}: chưa ghi được bộ đếm DNS Auto Lock: {lock_exc}","WARNING")
+                continue
             if frozen:
                 continue
             if just_locked:
@@ -4036,9 +4137,8 @@ def dns_pool_controller_cycle(*, frozen=False):
                                 "INFO",old["server_id"])
                             continue
                         try:
-                            if _autolock_capture(conn,pool,newa,cfg,lease_token,runtime):
+                            if not _pool_delete_assignment_records(conn,cf_cfg,zid,newa,before_change=capture_before_change):
                                 continue
-                            _pool_delete_assignment_records(conn,cf_cfg,zid,newa)
                             fresh_new=conn.execute("SELECT record_id_a,record_id_aaaa FROM dns_pool_assignments WHERE id=?",(newa["id"],)).fetchone()
                             if fresh_new and fresh_new["record_id_a"] is None and fresh_new["record_id_aaaa"] is None:
                                 conn.execute("DELETE FROM dns_pool_assignments WHERE id=?",(newa["id"],))
@@ -4066,7 +4166,7 @@ def dns_pool_controller_cycle(*, frozen=False):
                             conn.execute("UPDATE dns_pool_handoffs SET phase='ERROR',error=?,updated_at=? WHERE id=?",
                                          ("Không có VPS chờ; DNS cũ được giữ.",utcnow(),h["id"]));conn.commit();continue
                         # A China result may have arrived after the initial scan.
-                        if _autolock_observe(conn,pool,cfg,lease_token,runtime):
+                        if capture_before_change():
                             break
                         try:
                             try:
@@ -4126,12 +4226,11 @@ def dns_pool_controller_cycle(*, frozen=False):
                             # Remove ONLY the replacement ownership, verify deletion, then
                             # reopen the handoff so another standby can be selected.
                             try:
-                                if _autolock_capture(conn,pool,newa,cfg,lease_token,runtime):
-                                    continue   # DNS Auto Lock just engaged; cleanup owns the rest
                                 if not _pool_cycle_lease_is_live(conn,pool["id"],lease_token):
                                     conn.execute("UPDATE dns_pool_handoffs SET phase='CONFIRMED',error=?,updated_at=? WHERE id=?",
                                                  ("Controller OFF hoặc cycle lease đã mất; giữ DNS cũ, chờ reconciliation.",utcnow(),h["id"])); conn.commit(); continue
-                                _pool_delete_assignment_records(conn,cf_cfg,zid,newa)
+                                if not _pool_delete_assignment_records(conn,cf_cfg,zid,newa,before_change=capture_before_change):
+                                    continue
                                 fresh_new=conn.execute("SELECT record_id_a,record_id_aaaa FROM dns_pool_assignments WHERE id=?",(newa["id"],)).fetchone()
                                 if fresh_new and fresh_new["record_id_a"] is None and fresh_new["record_id_aaaa"] is None:
                                     conn.execute("DELETE FROM dns_pool_assignments WHERE id=?",(newa["id"],))
@@ -4155,13 +4254,12 @@ def dns_pool_controller_cycle(*, frozen=False):
                                     "WARNING",newa["server_id"])
                             continue
                         try:
-                            if _autolock_capture(conn,pool,old,cfg,lease_token,runtime):
-                                continue   # DNS Auto Lock just engaged; cleanup owns the rest
                             if not _pool_cycle_lease_is_live(conn,pool["id"],lease_token):
                                 conn.execute("UPDATE dns_pool_handoffs SET phase='CONFIRMED',error=?,updated_at=? WHERE id=?",
                                              ("Controller OFF hoặc cycle lease đã mất; giữ DNS cũ, chờ reconciliation.",utcnow(),h["id"])); conn.commit(); continue
                             conn.execute("UPDATE dns_pool_handoffs SET phase='REMOVING',updated_at=? WHERE id=?",(utcnow(),h["id"]));conn.commit()
-                            _pool_delete_assignment_records(conn,cf_cfg,zid,old)
+                            if not _pool_delete_assignment_records(conn,cf_cfg,zid,old,before_change=capture_before_change):
+                                continue
                             cur=conn.execute("DELETE FROM dns_pool_assignments WHERE id=? AND record_id_a IS NULL AND record_id_aaaa IS NULL",(old["id"],));conn.commit()
                             if cur.rowcount==1:
                                 conn.execute("UPDATE dns_pool_handoffs SET phase='DONE',error=NULL,updated_at=? WHERE id=?",(utcnow(),h["id"]));conn.commit()
@@ -4214,7 +4312,8 @@ def dns_pool_controller_cycle(*, frozen=False):
                                 f"{pool['name']} / {lc}: IP mới của {srv['name']} chưa an toàn ({repair_gate}); giữ DNS cũ và để handoff xử lý.",
                                 "WARNING",tracked["server_id"])
                             continue
-                        repaired,rreason=_pool_repair_active_content(conn,cf_cfg,zid,tracked,srv,pool,cfg,group_limits=group_limits)
+                        repaired,rreason=_pool_repair_active_content(conn,cf_cfg,zid,tracked,srv,pool,cfg,
+                            group_limits=group_limits,before_change=capture_before_change)
                         if repaired:
                             conn.execute("UPDATE dns_pool_assignments SET updated_at=? WHERE id=?",(utcnow(),tracked["id"])); conn.commit()
                             log_activity("DNS_POOL_IP_REPAIRED",f"{pool['name']} / {lc}: cập nhật DNS {srv['name']} theo IP mới sau khi eligibility/China gate đã ALLOW.","INFO",tracked["server_id"])
@@ -4235,7 +4334,7 @@ def dns_pool_controller_cycle(*, frozen=False):
                 while len(aa)<slots:
                     cand=_pool_choose_standby(conn,pool,lc,{a["server_id"] for a in aa},cfg,group_limits=group_limits)
                     if not cand: break
-                    if _autolock_observe(conn,pool,cfg,lease_token,runtime):
+                    if capture_before_change():
                         break
                     try:
                         ra,r6,oe=_pool_create_required_records(cf_cfg,zid,pool,cand)
@@ -4382,12 +4481,11 @@ def dns_pool_controller_cycle(*, frozen=False):
                         surplus=a
                         break
 
-                if surplus and _autolock_capture(conn,pool,surplus,cfg,lease_token,runtime):
-                    continue   # DNS Auto Lock just engaged; cleanup owns the rest
                 if surplus:
                     surplus_lc=str(surplus["local_code"] or "").strip().upper()
                     try:
-                        _pool_delete_assignment_records(conn,cf_cfg,zid,surplus)
+                        if not _pool_delete_assignment_records(conn,cf_cfg,zid,surplus,before_change=capture_before_change):
+                            continue
                         fresh=conn.execute("""SELECT record_id_a,record_id_aaaa
                             FROM dns_pool_assignments WHERE id=?""",
                             (surplus["id"],)).fetchone()
@@ -8666,9 +8764,10 @@ def china_target_report():
     current=conn.execute("SELECT * FROM servers WHERE id=?",(row["id"],)).fetchone()
     if not current or current["agent_token_hash"]!=row["agent_token_hash"]:
         conn.close(); return jsonify(ok=False,error="unauthorized"),401
-    if (not is_v6 and "tested_ip" not in data and "observed_at" not in data
-            and (current["current_ip"]!=row["current_ip"]
-                 or current["ip_change_ip_since"]!=row["ip_change_ip_since"])):
+    address_field = "current_ipv6" if is_v6 else "current_ip"
+    if ("tested_ip" not in data and "observed_at" not in data
+            and (current[address_field] != row[address_field]
+                 or (not is_v6 and current["ip_change_ip_since"] != row["ip_change_ip_since"]))):
         conn.close(); return jsonify(ok=True,ignored=True,reason="address_changed_during_report")
     row=current
     if not row["china_check_enabled"]:
@@ -8727,6 +8826,8 @@ def china_target_report():
         conn.execute("UPDATE servers SET ip_change_outbound_ip=? WHERE id=?",
                      (sample[0] if sample else row["current_ip"], row["id"]))
     _china_save_evidence(conn,row["id"],family,"outbound",sample,prior,new_status,new_fail,new_recover)
+    if sample and new_status == "BLOCKED":
+        _autolock_stage_report(conn, row["id"], family, cfg, captured)
     conn.commit(); fresh=conn.execute("SELECT * FROM servers WHERE id=?",(row["id"],)).fetchone(); conn.close()
     if new_status!=old_status:
         fam="IPv6" if is_v6 else "IPv4"
@@ -9148,6 +9249,8 @@ def probe_report():
     if not is_v6:
         conn.execute("UPDATE servers SET ip_change_probe_ip=? WHERE id=?", (sample[0] if sample else None, row["id"]))
     _china_save_evidence(conn,row["id"],family,"probe",sample,prior,new_status,new_fail,new_recover)
+    if sample and new_status == "BLOCKED":
+        _autolock_stage_report(conn, row["id"], family, cfg, captured)
     sid=row["id"]; conn.commit(); fresh=conn.execute("SELECT * FROM servers WHERE id=?",(sid,)).fetchone(); conn.close()
 
     if new_status!=old_status:

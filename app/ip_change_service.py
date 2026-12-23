@@ -1171,6 +1171,8 @@ def start_recovery_probe(main, server_id, reference):
 
 
 def _claim(main, server_id, recovery_probe=False):
+    if not recovery_probe and not main._autolock_before_auto(server_id):
+        return None
     with closing(main.db()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
@@ -1190,6 +1192,8 @@ def _claim(main, server_id, recovery_probe=False):
         candidate = dict(row, ip_change_status="IDLE")
         if auto:
             cfg = main.load_settings()
+            if main._autolock_auto_pending(conn, server_id, cfg):
+                return None
             probe = main.ip_change_mainland_probe()
             mode = _eligible_auto_mode(main, conn, candidate, cfg, probe, now,
                                        after=_last_recovery_approval(conn, server_id))
@@ -1235,6 +1239,8 @@ def _claim(main, server_id, recovery_probe=False):
 
 
 def _claim_post_retry(main, server_id, cfg, probe):
+    if not main._autolock_before_auto(server_id, cfg):
+        return None
     with closing(main.db()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM servers WHERE id=?", (server_id,)).fetchone()
@@ -1245,6 +1251,8 @@ def _claim_post_retry(main, server_id, cfg, probe):
         if wait_until and now < wait_until:
             return None
         auto = row["ip_change_mode"] in ("auto", "auto_dns")
+        if auto and main._autolock_auto_pending(conn, server_id, cfg):
+            return None
         candidate = dict(row, ip_change_status="IDLE")
         token = _token(main, row, now)
         owner = _key_owner(row)
@@ -1351,12 +1359,15 @@ def _post_guard(main, row, token):
         if fresh["current_ip"] != fresh["ip_change_blocked_ip"]:
             return "CANCELLED", "IPv4 đã thay đổi trước khi gửi yêu cầu."
         if fresh["ip_change_mode"] in ("auto", "auto_dns"):
+            cfg = main.load_settings()
+            if main._autolock_auto_pending(conn, row["id"], cfg):
+                return "CANCELLED", "DNS Auto Lock đang xác minh kết quả China BLOCKED."
             # The committed grant already charged quota and started cooldown.
             # Check live eligibility using the boundaries from before that grant.
             candidate = dict(fresh, ip_change_status="IDLE",
                              ip_change_last_request_at=row["ip_change_last_request_at"],
                              ip_change_auto_locked_until=row["ip_change_auto_locked_until"])
-            mode = _eligible_auto_mode(main, conn, candidate, main.load_settings(), main.ip_change_mainland_probe(),
+            mode = _eligible_auto_mode(main, conn, candidate, cfg, main.ip_change_mainland_probe(),
                                        datetime.now(timezone.utc), after=_last_recovery_approval(conn, row["id"]),
                                        granted=True)
             if mode != fresh["ip_change_mode"]:
@@ -1372,6 +1383,10 @@ def _post_guard(main, row, token):
 
 def _submit(main, row, token):
     replay = row["ip_change_status"] == "POST_RETRY_WAIT"
+    if row["ip_change_mode"] in ("auto", "auto_dns"):
+        # Pick up a report committed after the grant while the provider has
+        # yet to receive the POST. The writer guard checks for a newer report.
+        main._autolock_before_auto(row["id"])
     blocked, why = _post_guard(main, row, token)
     if blocked is not None:
         if blocked:
