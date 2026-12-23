@@ -2153,7 +2153,7 @@ def _china_report_sample(conn,row,data,family,source,now,cfg):
     """Validate the literal measured address and sampling time under the writer lock."""
     current=_autolock_norm_ip(row["current_ipv6" if family=="AAAA" else "current_ip"],family)
     prior=_china_read_evidence(conn,row["id"],family,source)
-    if "tested_ip" not in data and "observed_at" not in data:
+    if not {"tested_ip", "observed_at", "started_at"}.intersection(data):
         # An old Agent can still report legacy state. Do not let its report
         # overwrite a recent verified measurement from the same source.
         if _china_verified_evidence(conn,row,family,source,now,cfg):
@@ -2165,32 +2165,50 @@ def _china_report_sample(conn,row,data,family,source,now,cfg):
         if observed.utcoffset() is None:
             raise ValueError()
         observed=observed.astimezone(timezone.utc)
+        started = observed
+        if source == "outbound" and "started_at" in data:
+            started = datetime.fromisoformat(data["started_at"])
+            if started.utcoffset() is None:
+                raise ValueError()
+            started = started.astimezone(timezone.utc)
     except (ValueError,TypeError,OverflowError):
         return None,{},"invalid_measurement_time",400
     if not tested or type(data.get("reachable")) is not bool:
         return None,{},"invalid_measurement_family_or_ip",400
     epoch=conn.execute("SELECT value FROM settings WHERE key=?",(_china_epoch_key(row["id"],family),)).fetchone()
     changed_at=ip_change_service._parse(epoch[0]) if epoch else None
-    if (tested!=current or not timedelta(0)<=now-observed<=timedelta(seconds=_china_report_window(source,cfg))
-            or (changed_at and observed<changed_at)):
+    if source == "outbound" and "started_at" in data:
+        if data.get("address_epoch") != (epoch[0] if epoch else ""):
+            return None,{},"measurement_address_epoch_changed",409
+        address = ipaddress.ip_address(tested)
+        if not address.is_global or address.is_multicast or getattr(address, "ipv4_mapped", None):
+            return None,{},"measurement_source_not_public",400
+    window = timedelta(seconds=_china_report_window(source,cfg))
+    if (tested!=current or not now-window<=started<=observed<=now
+            or (changed_at and started<changed_at)):
         return None,{},"measurement_ip_or_time_no_longer_current",409
     prior=prior if prior.get("ip")==tested else {}
     previous_at=ip_change_service._parse(prior.get("at"))
     if previous_at and observed<=previous_at:
         return None,{},"measurement_already_processed",200
-    if previous_at and observed-previous_at>timedelta(seconds=_china_report_window(source,cfg)):
+    if previous_at and started < previous_at:
+        return None,{},"overlapping_measurement",409
+    if previous_at and observed-previous_at>window:
         prior=dict(prior,fail=0,recover=0)
     return (tested,observed.isoformat()),prior,None,200
 
 
-def _china_save_evidence(conn,server_id,family,source,sample,prior,state,fail=0,recover=0):
+def _china_save_evidence(conn,server_id,family,source,sample,prior,state,fail=0,recover=0,*,
+                         started_at=None,published_state=None):
     if sample is None:
         return
     ip,at=sample
     episode=None if state=="OK" else prior.get("episode") or (at if state=="BLOCKED" else None)
-    conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",(
-        _china_evidence_key(server_id,family,source),json.dumps({"ip":ip,"at":at,"state":state,
-                                                               "episode":episode,"fail":fail,"recover":recover})))
+    evidence = {"ip": ip, "at": at, "state": state, "episode": episode, "fail": fail, "recover": recover}
+    if started_at is not None:
+        evidence.update(started_at=started_at, published_state=published_state)
+    conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                 (_china_evidence_key(server_id,family,source), json.dumps(evidence)))
 
 
 def _china_reset_address_evidence(conn,server_id,family,now):
@@ -3608,7 +3626,8 @@ def _autolock_collect_one(conn, pool, assignment, cfg, now_ts):
         if proof and proof["state"] == "BLOCKED":
             began = ip_change_service._parse(proof.get("episode"))
             observed = ip_change_service._parse(proof["at"])
-            if began and began <= observed and (not assigned or assigned <= observed):
+            started = ip_change_service._parse(proof.get("started_at", proof["at"]))
+            if began and started and began <= observed and (not assigned or assigned <= started):
                 episodes.append((observed if assigned and began < assigned else began).timestamp())
     if not episodes or min(episodes) < now_ts - AUTOLOCK_WINDOW_SECONDS:
         return None
@@ -4851,7 +4870,7 @@ _CHINA_DISPLAY_SELECT = "SELECT servers.*, " + ", ".join(
 ) + " FROM servers"
 
 
-def _china_display_sample(row, family, source, cfg, now):
+def _china_display_sample(row, family, source, cfg, now, *, show_publication=False):
     v4 = family == "A"
     ip = _autolock_norm_ip(row["current_ip" if v4 else "current_ipv6"], family)
     prefix = "china" if source == "probe" else "china_outbound"
@@ -4876,7 +4895,10 @@ def _china_display_sample(row, family, source, cfg, now):
         if not observed or observed > received or (since and observed < since):
             return "UNKNOWN"
         if received - observed <= window:
-            return state if now - observed <= window and evidence.get("state") == state else "UNKNOWN"
+            measured_state = evidence.get("state")
+            if show_publication and source == "outbound" and evidence.get("started_at") is not None:
+                measured_state = evidence.get("published_state", measured_state)
+            return state if now - observed <= window and measured_state == state else "UNKNOWN"
 
     if v4:
         marker = row["ip_change_probe_ip" if source == "probe" else "ip_change_outbound_ip"]
@@ -4919,7 +4941,8 @@ def _vps_china_display(row, cfg, now):
 
     family_states = []
     for family in families:
-        states = {_china_display_sample(row, _china_family(family), source, cfg, now) for source in sources}
+        states = {_china_display_sample(row, _china_family(family), source, cfg, now, show_publication=True)
+                  for source in sources}
         family_states.append(next((s for s in ("BLOCKED", "OK", "SUSPECT", "RECOVERING", "NO_PORT")
                                    if s in states), "UNKNOWN"))
     if not sources or not families:
@@ -5871,7 +5894,8 @@ EOF
 chmod 600 /opt/relay-agent/config
 
 cat > /opt/relay-agent/agent.py <<'PY'
-import json, os, socket, subprocess, time, urllib.request, urllib.parse, threading, sys
+from datetime import datetime, timezone
+import errno, ipaddress, json, os, socket, subprocess, time, urllib.request, urllib.parse, threading, sys
 
 def load_config():
     vals={}
@@ -5951,46 +5975,128 @@ def public_ipv6():
     except Exception:
         return ""
 
-def tcp_check(ip,port,timeout):
-    started=time.time()
+def direct_source(value, version):
     try:
-        with socket.create_connection((ip,int(port)),timeout=float(timeout)):
-            return True,int((time.time()-started)*1000),"tcp_ok"
-    except Exception as e:
-        return False,None,str(e)[:120]
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if (address.version == version and address.is_global and not address.is_multicast
+            and not getattr(address, "ipv4_mapped", None)):
+        return str(address)
+    return None
 
-def icmp_check(ip,timeout):
+
+def tcp_check(ip,port,timeout,evidence_ip=None):
+    started=time.time()
+    if not evidence_ip:
+        try:
+            with socket.create_connection((ip,int(port)),timeout=float(timeout)):
+                return True,int((time.time()-started)*1000),"tcp_ok",None
+        except Exception as e:
+            return False,None,str(e)[:120],None
+
+    # Literal targets resolve to one socket. Read the source before closing it,
+    # including on timeout. An error before source selection proves nothing.
+    version = 6 if ":" in ip else 4
+    try:
+        af, socktype, proto, _, dest = socket.getaddrinfo(ip,port,0,socket.SOCK_STREAM,0,socket.AI_NUMERICHOST)[0]
+        with socket.socket(af, socktype, proto) as sock:
+            sock.settimeout(float(timeout))
+            try:
+                sock.connect(dest)
+                return True,int((time.time()-started)*1000),"tcp_ok",direct_source(sock.getsockname()[0],version)
+            except OSError as e:
+                source = None
+                if isinstance(e, TimeoutError) or e.errno == errno.ETIMEDOUT:
+                    source = direct_source(sock.getsockname()[0],version)
+                return False,None,str(e)[:120],source
+    except Exception as e:
+        return False,None,str(e)[:120],None
+
+def icmp_route_source(ip,version):
+    # A kernel route lookup is local. It sends no probe and leaves the
+    # original ping path available when iproute2/source selection is ambiguous.
+    try:
+        result = subprocess.run(["ip", "-j", "-6" if version == 6 else "-4", "route", "get", ip,
+                                 "ipproto", "58" if version == 6 else "1"],
+                                capture_output=True, text=True, timeout=1, check=True)
+        routes = json.loads(result.stdout)
+        if len(routes) == 1 and routes[0].get("type", "unicast") == "unicast":
+            return direct_source(routes[0].get("prefsrc", routes[0].get("src")), version)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def icmp_check(ip,timeout,evidence_ip=None):
+    version = 6 if ":" in ip else 4
+    source = icmp_route_source(ip, version) if evidence_ip else None
+    if source != evidence_ip:
+        source = None
     started=time.time()
     try:
         sec=max(1,int(timeout))
+        args = ["ping", "-6" if version == 6 else "-4", "-n", "-c", "1", "-W", str(sec)]
+        if source:
+            args.extend(["-I", source])
         p=subprocess.run(
-            ["ping","-6" if ":" in ip else "-4","-n","-c","1","-W",str(sec),ip],
+            args + [ip],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=sec+2
         )
         if p.returncode==0:
-            return True,int((time.time()-started)*1000),"icmp_ok"
-        return False,None,"icmp_fail"
+            return True,int((time.time()-started)*1000),"icmp_ok",source
+        return False,None,"icmp_fail",source if p.returncode == 1 else None
     except Exception as e:
-        return False,None,("icmp_error:"+str(e))[:120]
+        return False,None,("icmp_error:"+str(e))[:120],None
 
-def check_one_target(ip,port,timeout,mode):
+def check_one_target(ip,port,timeout,mode,evidence_ip=None):
     mode=(mode or "auto").lower()
     if mode=="icmp":
-        return icmp_check(ip,timeout), "icmp"
+        return icmp_check(ip,timeout,evidence_ip), "icmp"
     if mode=="tcp":
-        return tcp_check(ip,port,timeout), "tcp"
+        return tcp_check(ip,port,timeout,evidence_ip), "tcp"
 
     # AUTO: try ICMP first. Some providers block ICMP, so fall back to TCP.
-    icmp, _ = icmp_check(ip,timeout), "icmp"
+    icmp = icmp_check(ip,timeout,evidence_ip)
     if icmp[0]:
         return icmp, "icmp"
-    tcp = tcp_check(ip,port,timeout)
+    tcp = tcp_check(ip,port,timeout,evidence_ip)
     if tcp[0]:
-        return tcp, "tcp"
+        return tcp[:3] + (tcp[3] if tcp[3] == icmp[3] else None,), "tcp"
     note=f"icmp={icmp[2]};tcp={tcp[2]}"
-    return (False,None,note[:120]), "auto"
+    return (False,None,note[:120],tcp[3] if tcp[3] == icmp[3] else None), "auto"
+
+
+def china_outbound_round(targets, preferred, timeout, mode, binding):
+    evidence_ip = binding.get("ip") if binding else None
+    started = time.time()
+    monotonic_started = time.monotonic()
+    reachable, latency, selected = False, None, ""
+    notes = []
+    sources = set()
+    for target in targets:
+        ip, port = str(target.get("ip") or ""), int(target.get("port") or 443)
+        (reachable, latency, note, source), used_mode = check_one_target(ip,port,timeout,mode,evidence_ip)
+        sources.add(source)
+        key = f"{ip}|{port}"
+        if reachable:
+            selected = key
+            notes.append(f"{key}={used_mode}_ok")
+            break
+        notes.append(f"{key}={used_mode}_fail:{note}")
+    report = dict(reachable=reachable, latency_ms=latency, target=selected or preferred,
+                  note="; ".join(notes)[:300])
+    if evidence_ip and sources == {evidence_ip}:
+        finished = time.time()
+        elapsed = time.monotonic() - monotonic_started
+        if finished >= started and abs(finished - started - elapsed) <= 1:
+            report.update(tested_ip=evidence_ip,
+                          started_at=datetime.fromtimestamp(started, timezone.utc).isoformat(),
+                          observed_at=datetime.fromtimestamp(finished, timezone.utc).isoformat(),
+                          address_epoch=binding["epoch"])
+    return report, selected
 
 def log(msg):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, file=sys.stderr, flush=True)
@@ -6187,24 +6293,15 @@ while True:
         pref=preferred[family]
         if pref:
             targets.sort(key=lambda t:0 if f"{t.get('ip')}|{t.get('port')}"==pref else 1)
-        reachable=False; latency=None; selected=""; notes=[]
         timeout=max(1,min(10,int(china_cfg.get("timeout") or 3)))
         mode=str(china_cfg.get("mode") or "auto").lower()
         if mode not in ("auto","icmp","tcp"): mode="auto"
-        for t in targets:
-            ip=str(t.get("ip") or ""); port=int(t.get("port") or 443)
-            (ok,ms,note),used_mode=check_one_target(ip,port,timeout,mode)
-            key=f"{ip}|{port}"
-            if ok:
-                reachable=True; latency=ms; selected=key; preferred[family]=key
-                notes.append(f"{key}={used_mode}_ok"); break
-            notes.append(f"{key}={used_mode}_fail:{note}")
+        binding = (china_cfg.get("outbound_evidence") or {}).get(family)
+        report, selected = china_outbound_round(targets, pref, timeout, mode, binding)
+        if selected:
+            preferred[family] = selected
         try:
-            api("/api/v1/china-target/report",{
-                "server_uuid":SERVER_UUID,"family":family,"reachable":reachable,
-                "latency_ms":latency,"target":selected or preferred[family],
-                "note":"; ".join(notes)[:300],
-            })
+            api("/api/v1/china-target/report",dict(report, server_uuid=SERVER_UUID, family=family))
         except Exception as e:
             log("china "+family+" report error: "+repr(e))
         last_check[family]=now
@@ -8722,6 +8819,28 @@ def china_target_config():
     if preferred: targets_v4.sort(key=lambda t:0 if f"{t['ip']}|{t['port']}"==preferred else 1)
     if preferred_v6: targets_v6.sort(key=lambda t:0 if f"{t['ip']}|{t['port']}"==preferred_v6 else 1)
 
+    bindings = {}
+    if enabled:
+        # Read each address with its generation in a single SQLite snapshot.
+        # The bearer-authenticated Agent echoes the generation only for a
+        # round whose actual source matched the configured address.
+        with closing(db()) as conn:
+            snapshot = conn.execute("""SELECT current_ip,current_ipv6,
+                (SELECT value FROM settings WHERE key='china_ip_v102:'||servers.id||':A') AS epoch_a,
+                (SELECT value FROM settings WHERE key='china_ip_v102:'||servers.id||':AAAA') AS epoch_aaaa
+                FROM servers WHERE id=? AND agent_token_hash=? AND china_check_enabled=1""",
+                (row["id"], row["agent_token_hash"])).fetchone()
+        if snapshot:
+            for name, family, targets, column, epoch in (
+                ("ipv4", "A", targets_v4, "current_ip", "epoch_a"),
+                ("ipv6", "AAAA", targets_v6, "current_ipv6", "epoch_aaaa"),
+            ):
+                ip = _autolock_norm_ip(snapshot[column], family)
+                if name in selected and targets and ip:
+                    address = ipaddress.ip_address(ip)
+                    if address.is_global and not address.is_multicast and not getattr(address, "ipv4_mapped", None):
+                        bindings[name] = {"ip": ip, "epoch": snapshot[epoch] or ""}
+
     return jsonify({
         "ok":True,
         "enabled":enabled,
@@ -8743,7 +8862,18 @@ def china_target_config():
         "ipv6_enabled":bool(enabled and "ipv6" in selected and targets_v6 and str(row["current_ipv6"] or "").strip()),
         "preferred":preferred,
         "preferred_v6":preferred_v6,
+        "outbound_evidence":bindings,
     })
+
+
+def _china_outbound_transition(reachable, state, fail, recover, fail_threshold, recover_threshold):
+    if reachable:
+        recover += 1
+        if state in ("BLOCKED", "RECOVERING"):
+            return ("OK" if recover >= recover_threshold else "RECOVERING"), 0, recover
+        return "OK", 0, min(recover, recover_threshold)
+    fail += 1
+    return ("BLOCKED" if fail >= fail_threshold else "SUSPECT"), fail, 0
 
 
 @app.post("/api/v1/china-target/report")
@@ -8760,12 +8890,13 @@ def china_target_report():
     if family is None:
         return jsonify(ok=False,error="invalid_measurement_family"),400
     is_v6=family=="AAAA"
+    has_measurement = any(key in data for key in ("tested_ip", "observed_at", "started_at"))
     conn=db(); conn.execute("BEGIN IMMEDIATE")
     current=conn.execute("SELECT * FROM servers WHERE id=?",(row["id"],)).fetchone()
     if not current or current["agent_token_hash"]!=row["agent_token_hash"]:
         conn.close(); return jsonify(ok=False,error="unauthorized"),401
     address_field = "current_ipv6" if is_v6 else "current_ip"
-    if ("tested_ip" not in data and "observed_at" not in data
+    if (not has_measurement
             and (current[address_field] != row[address_field]
                  or (not is_v6 and current["ip_change_ip_since"] != row["ip_change_ip_since"]))):
         conn.close(); return jsonify(ok=True,ignored=True,reason="address_changed_during_report")
@@ -8801,15 +8932,16 @@ def china_target_report():
     old_fail=int((prior.get("fail") if sample else row[fail_field]) or 0)
     old_recover=int((prior.get("recover") if sample else row[recover_field]) or 0)
 
-    if reachable:
-        new_fail=0; new_recover=old_recover+1
-        if verified_status in ("BLOCKED","RECOVERING"):
-            new_status="OK" if new_recover>=recover_threshold else "RECOVERING"
-        else:
-            new_status="OK"; new_recover=min(new_recover,recover_threshold)
-    else:
-        new_recover=0; new_fail=old_fail+1
-        new_status="BLOCKED" if new_fail>=fail_threshold else "SUSPECT"
+    proof_status, proof_fail, proof_recover = _china_outbound_transition(
+        reachable, verified_status, old_fail, old_recover, fail_threshold, recover_threshold)
+    started_at = data.get("started_at") if sample else None
+    new_status, new_fail, new_recover = proof_status, proof_fail, proof_recover
+    if started_at is not None:
+        # Existing China Check hysteresis continues across Agent updates. The
+        # Auto Lock streak starts from confirmed samples of the current IP.
+        new_status, new_fail, new_recover = _china_outbound_transition(
+            reachable, old_status, int(row[fail_field] or 0), int(row[recover_field] or 0),
+            fail_threshold, recover_threshold)
 
     now=captured.isoformat()
     stored_recover = new_recover
@@ -8825,8 +8957,9 @@ def china_target_report():
         # this compatibility marker. Auto Lock only reads verified samples.
         conn.execute("UPDATE servers SET ip_change_outbound_ip=? WHERE id=?",
                      (sample[0] if sample else row["current_ip"], row["id"]))
-    _china_save_evidence(conn,row["id"],family,"outbound",sample,prior,new_status,new_fail,new_recover)
-    if sample and new_status == "BLOCKED":
+    _china_save_evidence(conn,row["id"],family,"outbound",sample,prior,proof_status,proof_fail,proof_recover,
+                         started_at=started_at, published_state=new_status)
+    if sample and proof_status == "BLOCKED" and new_status == "BLOCKED":
         _autolock_stage_report(conn, row["id"], family, cfg, captured)
     conn.commit(); fresh=conn.execute("SELECT * FROM servers WHERE id=?",(row["id"],)).fetchone(); conn.close()
     if new_status!=old_status:
