@@ -6250,7 +6250,7 @@ def heartbeat_loop():
                 cached_ipv6=fresh_ipv6
                 save_cached_ipv6(fresh_ipv6)
 
-            if cached_ip:
+            if cached_ip or cached_ipv6:
                 payload={"server_uuid":SERVER_UUID,"ip":cached_ip,"ipv6":cached_ipv6,"traffic_raw_bytes":traffic_raw_bytes(),"local_hint":LOCAL_HINT}
                 metrics,previous_cpu=resource_snapshot(previous_cpu)
                 if metrics is not None:
@@ -8998,12 +8998,25 @@ def heartbeat():
         local_hint = ""
     if not server_uuid:
         return jsonify({"ok": False, "error": "server_uuid required"}), 400
-    if not current_ip:
-        return jsonify({"ok": False, "error": "ip required"}), 400
-    try:
-        ipaddress.ip_address(current_ip)
-    except ValueError:
-        return jsonify({"ok": False, "error": "invalid ip"}), 400
+    # IPv4 and IPv6 are independent. An IPv6-only agent is a valid heartbeat,
+    # and an omitted family means that the agent temporarily could not measure
+    # it; the stored address must be preserved rather than cleared.
+    if not current_ip and not current_ipv6:
+        return jsonify({"ok": False, "error": "ip or ipv6 required"}), 400
+    if current_ip:
+        try:
+            parsed4=ipaddress.ip_address(current_ip)
+            if parsed4.version != 4:
+                # A legacy Agent may have put its only IPv6 address in `ip`.
+                # Normalize it into the IPv6 field rather than storing it as IPv4.
+                if parsed4.version == 6:
+                    if not current_ipv6:
+                        current_ipv6 = current_ip
+                    current_ip = ""
+                else:
+                    return jsonify({"ok": False, "error": "invalid ipv4"}), 400
+        except ValueError:
+            return jsonify({"ok": False, "error": "invalid ipv4"}), 400
     if current_ipv6:
         try:
             parsed6=ipaddress.ip_address(current_ipv6)
@@ -9029,6 +9042,11 @@ def heartbeat():
         conn.close()
         return jsonify({"ok": False, "error": "unauthorized"}), 401
 
+    # Keep the last known address for a family that was not reported this
+    # cycle. This covers transient discovery failures and legacy Agents while
+    # still allowing a new IPv6-only server to heartbeat with an empty IPv4.
+    current_ip = current_ip if current_ip else row["current_ip"]
+    current_ipv6 = current_ipv6 if current_ipv6 else row["current_ipv6"]
     previous_ip = row["current_ip"]
     ip_changed = bool(previous_ip and previous_ip != current_ip)
     previous_ipv6 = row["current_ipv6"] if "current_ipv6" in row.keys() else None
